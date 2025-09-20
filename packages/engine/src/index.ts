@@ -4,3 +4,7 @@ export * from "./camera";
 export * from "./geometry";
 export type { BlockAccessor } from "./engine";
 export * from "./orbit-controller";
+export * from "./physics";
+export * from "./follow";
+export { attachKoraBranding } from "./branding";
+export * from "./editor/editor-controller";

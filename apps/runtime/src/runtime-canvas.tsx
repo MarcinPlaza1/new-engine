@@ -46,6 +46,8 @@ export function RuntimeCanvas() {
           const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
           const pick = (engine as any).pickFromNdc?.(x, y) as any;
           if (!pick) return;
+          // Update selection to clicked block/cell
+          try { (engine as any).setSelectedBlock?.(pick.block); } catch {}
           // LMB: remove; RMB: place; Shift+LMB: paint micro; Ctrl+LMB: erase micro
           const isLeft = e.button === 0;
           const isRight = e.button === 2;
@@ -78,6 +80,18 @@ export function RuntimeCanvas() {
             : (chunk.blocks[x + y * chunk.size + z * chunk.size * chunk.size] as any);
         engine.setBlockAccessor(accessor);
         engine.setMicroResolver((handle: number) => voxResolveMicro(chunk, handle));
+        // Auto: terrain heightfield collider from the same generator
+        try {
+          await engine.enablePhysics({ gravity: [0, -9.81, 0] });
+          engine.upsertTerrainHeightfieldFromGenerator(
+            "runtime-terrain",
+            size,
+            size,
+            1,
+            [0, 0],
+            (x, z) => defaultHeightFn(x, z, { baseHeight, amplitude, frequency })
+          );
+        } catch {}
         // Hook editing callbacks into world
         (engine as any).setEditingCallbacks?.({
           setSolid: (x: number, y: number, z: number, m: number) => {

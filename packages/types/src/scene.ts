@@ -55,6 +55,8 @@ export interface SceneEntityDescriptor {
    */
   color?: Vec3;
   material?: MaterialDescriptor;
+  /** Optional physics configuration for this entity. */
+  physics?: EntityPhysicsDescriptor;
 }
 
 export interface SceneDescriptor {
@@ -63,6 +65,8 @@ export interface SceneDescriptor {
   /** Base URL used to resolve mesh and texture assets. */
   assetBaseUrl?: string;
   entities: SceneEntityDescriptor[];
+  /** Optional scene-wide physics config. */
+  physics?: { gravity?: Vec3; materials?: Record<string, PhysicsMaterial>; defaultMaterial?: string } | undefined;
 }
 
 export interface MeshAssetData {
@@ -71,3 +75,27 @@ export interface MeshAssetData {
   uvs?: number[];
   indices: number[];
 }
+
+export type PhysicsBodyType = "dynamic" | "fixed" | "kinematicPosition" | "kinematicVelocity";
+
+export interface PhysicsColliderParams {
+  restitution?: number;
+  friction?: number;
+  density?: number;
+}
+
+export type PhysicsColliderDescriptor =
+  | ({ kind: "box"; halfExtents?: Vec3 } & PhysicsColliderParams)
+  | ({ kind: "ball"; radius?: number } & PhysicsColliderParams)
+  | ({ kind: "mesh"; useTrimesh?: boolean } & PhysicsColliderParams);
+
+export interface EntityPhysicsDescriptor {
+  body: PhysicsBodyType;
+  collider?: PhysicsColliderDescriptor;
+  /** Collision filtering: membership group bits and mask bits (0..65535). */
+  groups?: { membership: number; mask: number };
+  /** Material preset name or inline material values. */
+  material?: string | PhysicsMaterial;
+}
+
+export interface PhysicsMaterial { friction: number; restitution: number }

@@ -1,6 +1,6 @@
 # UGC 3D Platform POC
 
-Repozytorium zawiera prototypowa implementacje autorskiego silnika WebGPU oraz otoczenie narzedziowe (edytor, runtime, backend, pipeline assetow) zgodnie z dokumentami architektonicznymi.
+Repozytorium zawiera prototypowa implementacje autorskiego silnika WebGPU — Kora Engine — oraz otoczenie narzedziowe (edytor, runtime, backend, pipeline assetow) zgodnie z dokumentami architektonicznymi.
 
 - Dokumentacja architektury: `docs/architecture.md`
 - Roadmapa: `docs/roadmap.md`
@@ -24,5 +24,5 @@ Zobacz `docs/poc-overview.md` dla szczegolowego opisu modulow i nastepnych kroko
 - Logi symulacji, metryki i snapshoty zapisywane sa w `/static/simulations/<experience>/<simulation>` i sa linkowane w UI/CI.
 
 ## Maintenance
-- `npm run cleanup:storage` � usuwa katalogi w `storage/builds` i `storage/simulations` starsze niz `STORAGE_RETENTION_DAYS` (domyslnie 7 dni).
+- `npm run cleanup:storage` � usuwa katalogi w `storage/builds` i `storage/simulations` starsze niz `STORAGE_RETENTION_DAYS` (domyslnie 7 dni).
 

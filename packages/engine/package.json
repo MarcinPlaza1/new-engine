@@ -1,5 +1,6 @@
 {
   "name": "@ugc/engine",
+  "description": "Kora Engine — WebGPU voxel and scene engine for the UGC platform",
   "version": "0.1.0",
   "type": "module",
   "main": "dist/index.js",
@@ -15,7 +16,8 @@
   "dependencies": {
     "@ugc/types": "^0.1.0",
     "@ugc/voxels": "^0.1.0",
-    "gl-matrix": "^3.4.3"
+    "gl-matrix": "^3.4.3",
+    "@dimforge/rapier3d-compat": "^0.13.1"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.65",

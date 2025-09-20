@@ -5,7 +5,7 @@
 ### Dostarczone
 - Monorepo npm workspaces z aplikacjami `apps/editor`, `apps/runtime`, `apps/api` oraz pakietami silnika i UI; repo uruchamialne po `npm install`.
 - Webowy edytor z WebGPU viewportem, stanem Zustand i przyciskiem `Publish` uderzajacym w backend NestJS; bledy assetow raportowane bezposrednio w UI.
-- WebGPU engine (`@ugc/engine`) z pipeline renderowania, logika playback i przetwarzanie sceny; runtime singleplayer pobiera manifest URL i ustawia asset base.
+- Kora Engine (WebGPU, pakiet `@ugc/engine`) z pipeline renderowania, logika playback i przetwarzanie sceny; runtime singleplayer pobiera manifest URL i ustawia asset base.
 - Backend NestJS (`apps/api`) z modulami Accounts/Catalog/Publishing oraz storage w Redis + file system; build queue symuluje etapy i zwraca linki do manifestu.
 - Workflow GitHub Actions `Publish Experience` automatyzuje `asset-pipeline publish` po pushu na `main` (artefakty trafiaja do lokalnego storage).
 - Endpoint `/api/webhooks/simulation` pozwala rejestrowac pushowe powiadomienia o statusie symulacji (CI/Run Tests).
@@ -47,18 +47,18 @@ infra/
 ## 2. Webowy edytor (apps/editor)
 **Status:** Dostarczony POC (UI, WebGPU viewport, publikacja scen do backendu + przycisk `Run Tests`).
 - React + Vite + TypeScript.
-- Autorski silnik (`@ugc/engine`) renderuje WebGPU (bez Babylon/Three).
+- Kora Engine (`@ugc/engine`) renderuje WebGPU (bez Babylon/Three).
 - Widoki: outline sceny, inspector transformacji, edytor skryptow (Monaco), viewport 3D.
 - Store (`@ugc/state`) dostarcza scene startowa i zarzadza wyborem obiektow.
 - Przyciski "Play" steruja wykonywaniem skryptow, "Run Tests" kolejkue symulacje headless, "Publish" uderza w API publikacji.
-- UI pokazuje status symulacji wraz z linkami do logow/metryk/snapshotow oraz skrótem metryk.
+- UI pokazuje status symulacji wraz z linkami do logow/metryk/snapshotow oraz skrï¿½tem metryk.
 
 **Uruchomienie (lokalnie):**
 1. `npm install` (workspace).
 2. `npm run dev:editor`.
 3. Otworz `http://localhost:5173` w przegladarce z obsluga WebGPU (Chrome Canary/Edge z flagami).
 
-## 3. Autorski silnik WebGPU (`packages/engine`)
+## 3. Kora Engine â€” autorski silnik WebGPU (`packages/engine`)
 **Status:** Dostarczony POC (rendering WebGPU, prymitywy, skrypty, kontrola playback).
 - Klasa `Engine` zarzadza device, pipeline i petla renderujaca.
 - `Scene` generuje bufory GPU na podstawie descriptorow scen, kompiluje skrypty JS i aktualizuje uniformy.
@@ -75,7 +75,7 @@ infra/
 **Status:** Dostarczony POC (NestJS + Redis, symulowana kolejka buildow i storage plikow).
 - NestJS (`AccountsModule`, `CatalogModule`, `PublishingModule`).
 - Persistencja: PostgreSQL przechowuje konta i katalog, Redis utrzymuje statusy buildow.
-- Seed: konto twórcy i starter experience zakladane przy starcie aplikacji.
+- Seed: konto twï¿½rcy i starter experience zakladane przy starcie aplikacji.
 - `POST /api/publishing/experiences` - symulowana kolejka buildow (setTimeout -> completed, zapis w katalogu).
 - `GET /api/catalog/experiences` - lista opublikowanych buildow (uzywana przez katalog/runtime).
 - `/api/webhooks/simulation` - rejestracja webhookow pushowych dla statusu symulacji.

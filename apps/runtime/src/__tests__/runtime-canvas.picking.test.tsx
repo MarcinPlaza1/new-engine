@@ -63,8 +63,10 @@ describe("RuntimeCanvas picking", () => {
       x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100, toJSON() {},
     } as any);
 
-    // Click center (50, 50) -> NDC (0, 0)
-    fireEvent.click(queried, { clientX: 50, clientY: 50 } as any);
+    // Wait for engine to be created and listeners attached
+    await waitFor(() => expect(latestEngine).toBeTruthy());
+    // Mouse down at center (50, 50) -> NDC (0, 0)
+    fireEvent.mouseDown(queried, { clientX: 50, clientY: 50, button: 0 } as any);
 
     // Assert calls on the actual instance created by the component
     expect(latestEngine).toBeTruthy();
