@@ -1,9 +1,9 @@
-import type { EngineHooks, EngineMetrics, SceneDescriptor } from "@ugc/types";
+import type { EngineHooks, EngineMetrics, SceneDescriptor, SceneEntityDescriptor, Vec3 } from "@ugc/types";
 import { MICRO_RES } from "@ugc/types";
 import { mat3, mat4 } from "gl-matrix";
 import { ddaCoarse, ddaMicro, greedyMeshMicro, greedyMeshCoarse, microIndex, type Ray, type BlockAccessor, type Block } from "@ugc/voxels";
 import { PerspectiveCamera } from "./camera";
-import { Scene } from "./scene";
+import { Scene, type RenderEntity } from "./scene";
 import shaderSource from "./shaders/basic.wgsl?raw";
 import type { EngineContext } from "./context";
 import { configureCanvasContext } from "./core/gpu-context";
@@ -18,6 +18,10 @@ import { TerrainRenderer } from "./renderers/terrain-renderer";
 import { MicroWorkerManager, type MicroNeighborPlanes } from "./meshing/worker-manager";
 import { sampleNeighborFilled as sampleFilledExt, sampleNeighborMaterial as sampleMaterialExt } from "./blocks/neighbor-sampling";
 import { ObjectUniformAllocator } from "./core/object-uniform-allocator";
+import { Physics, type RigidBodyOptions, type PhysicsColliderOptions } from "./physics";
+import { computeFollowCamera, type FollowParams } from "./follow";
+import { createCubeGeometry, createPlaneGeometry, createSphereGeometry, createCylinderGeometry, createConeGeometry, createTorusGeometry, createGeometryFromAsset, transformGeometry, type MeshGeometry } from "./geometry";
+import { attachKoraBranding } from "./branding";
 
 export interface EngineOptions {
   canvas: HTMLCanvasElement;
@@ -43,6 +47,7 @@ export class Engine {
   private overlayColorBuffer!: GPUBuffer;
   private overlayBindGroup!: GPUBindGroup;
   private overlayBlock: [number, number, number] | null = null;
+  private overlayAabb: { min: [number, number, number]; max: [number, number, number] } | null = null;
   private overlayColor: [number, number, number, number] = [0.45, 0.85, 1.0, 0.25];
   private overlayScale = 1.001;
   private microCellOverlayColor: [number, number, number, number] = [0.55, 0.9, 1.0, 0.35];
@@ -129,6 +134,18 @@ export class Engine {
   private microManager: MicroWorkerManager | null = null;
   private useMicroWorker = false;
   private resizeRaf: number | null = null;
+  private brandingCleanup: (() => void) | null = null;
+  // Physics
+  private physics: Physics | null = null;
+  private physicsEnabled = false;
+  private collisionHandler: ((a: string, b: string) => void) | null = null;
+  private voxelPhysicsConfig: { chunkSize: number; buildCoarse: boolean; buildMicro: boolean } = { chunkSize: 32, buildCoarse: true, buildMicro: true };
+  private blockMaterialPresets: Record<number, { friction?: number; restitution?: number }> = {};
+  private chunkColliderHashes: Map<string, Map<number, string>> = new Map();
+  private heightfieldCache: Map<string, { rows: number; cols: number; scale: { x: number; y: number; z: number }; hash: string }> = new Map();
+  // Camera follow state
+  private followTargetId: string | null = null;
+  private followParams: FollowParams = { offset: [0, 2, -6], smooth: 12 };
 
   // Declarations for prototype-augmented methods
   private microQuadsToGeometry!: (quads: Quad[]) => {
@@ -170,7 +187,9 @@ export class Engine {
 
   static async create(options: EngineOptions): Promise<Engine> {
     const instance = new Engine();
+    try { if (typeof console !== "undefined") console.log("Kora Engine: initializing WebGPU…"); } catch {}
     await instance.initialize(options);
+    try { if (typeof console !== "undefined") console.log("Kora Engine: ready"); } catch {}
     return instance;
   }
 
@@ -328,6 +347,9 @@ export class Engine {
 
     // Setup micro-meshing worker (optional)
     this.setupMicroWorker(options.microMeshingWorker ?? null);
+
+    // Attach small branding overlay (no-op in non-DOM envs)
+    try { this.brandingCleanup = attachKoraBranding(options.canvas); } catch {}
   }
 
   private scheduleResize() {
@@ -362,6 +384,50 @@ export class Engine {
     this.scene = new Scene(context, this.camera, this.hooks);
     this.scene.setPlaybackActive(this.playbackActive);
     await this.scene.load(descriptor);
+
+    // Auto-enable physics and create bodies/colliders from scene descriptor
+    if ((descriptor as any).physics && !this.isPhysicsEnabled()) {
+      await this.enablePhysics({ gravity: (descriptor as any).physics?.gravity });
+    }
+    if (this.isPhysicsEnabled()) {
+      for (const ent of descriptor.entities) {
+        const phys: any = (ent as any).physics;
+        if (!phys) continue;
+        try {
+          if (phys.collider?.kind === "mesh" && phys.body === "fixed") {
+            const geom = await this.computeEntityWorldGeometry(ent, descriptor.assetBaseUrl);
+            this.addStaticMeshCollider(ent.id, { vertices: geom.vertices, indices: geom.indices }, { friction: phys.collider?.friction, restitution: phys.collider?.restitution });
+          } else {
+            const body: RigidBodyOptions = {
+              type: phys.body,
+              position: ent.transform.position,
+              rotationEuler: ent.transform.rotation,
+            } as any;
+            const sceneMat = (descriptor as any)?.physics?.materials ?? undefined;
+            const defaultMatName = (descriptor as any)?.physics?.defaultMaterial as string | undefined;
+            const resolveFriction = () => (typeof phys.material === "string" ? sceneMat?.[phys.material]?.friction : phys.material?.friction) ?? (defaultMatName ? sceneMat?.[defaultMatName]?.friction : undefined) ?? phys.collider?.friction;
+            const resolveRestitution = () => (typeof phys.material === "string" ? sceneMat?.[phys.material]?.restitution : phys.material?.restitution) ?? (defaultMatName ? sceneMat?.[defaultMatName]?.restitution : undefined) ?? phys.collider?.restitution;
+            const collider: any = (() => {
+              const c = phys.collider;
+              if (!c) return undefined;
+              if (c.kind === "box") {
+                const sx = ent.transform.scale[0] * (c.halfExtents?.[0] != null ? c.halfExtents[0] : 0.5);
+                const sy = ent.transform.scale[1] * (c.halfExtents?.[1] != null ? c.halfExtents[1] : 0.5);
+                const sz = ent.transform.scale[2] * (c.halfExtents?.[2] != null ? c.halfExtents[2] : 0.5);
+                return { shape: { kind: "box", halfExtents: [sx, sy, sz] }, restitution: resolveRestitution(), friction: resolveFriction(), density: c.density, groups: phys.groups };
+              } else if (c.kind === "ball") {
+                const r = (c.radius != null ? c.radius : 0.5) * Math.max(ent.transform.scale[0], ent.transform.scale[1], ent.transform.scale[2]);
+                return { shape: { kind: "ball", radius: r }, restitution: resolveRestitution(), friction: resolveFriction(), density: c.density, groups: phys.groups };
+              }
+              return undefined;
+            })();
+            this.addRigidBody(ent.id, body, collider);
+          }
+        } catch (e) {
+          console.warn("Auto-physics failed for entity", ent.id, e);
+        }
+      }
+    }
   }
 
   start() {
@@ -385,6 +451,29 @@ export class Engine {
       accumulator += deltaSec;
 
       while (accumulator >= fixedDt) {
+        // Step physics first so scene can consume updated transforms
+        if (this.physicsEnabled && this.physics) {
+          this.physics.step(fixedDt);
+          if (this.scene) {
+            this.physics.syncSceneEntities({
+              setEntityTransform: (id: string, t: { position?: Vec3; rotation?: Vec3; scale?: Vec3 }) => {
+                this.scene!.setEntityTransform(id, t as any);
+              },
+            } as any);
+          }
+        }
+        // Apply camera follow after physics sync (so it targets updated transforms)
+        if (this.followTargetId && this.scene) {
+          const e = (this.scene as any).getEntityById(this.followTargetId) as RenderEntity | undefined;
+          if (e) {
+            const tp = e.descriptor.transform.position as unknown as [number, number, number];
+            const curPos = this.camera.position as unknown as [number, number, number];
+            const curTarget = this.camera.target as unknown as [number, number, number];
+            const next = computeFollowCamera(curPos, curTarget, tp, this.followParams, fixedDt);
+            this.camera.position = new Float32Array(next.nextPos) as unknown as any;
+            this.camera.target = new Float32Array(next.nextTarget) as unknown as any;
+          }
+        }
         this.scene?.update(fixedDt);
         this.hooks?.onFrame?.(fixedDt);
         accumulator -= fixedDt;
@@ -404,6 +493,240 @@ export class Engine {
     }
   }
 
+  // --- Physics API ---
+  async enablePhysics(options?: { gravity?: Vec3 }) {
+    if (this.physicsEnabled) return;
+    this.physics = await Physics.create({ gravity: options?.gravity });
+    this.physicsEnabled = true;
+    if (this.hooks?.onCollision || (this.hooks as any)?.onCollisionStart || (this.hooks as any)?.onCollisionEnd) {
+      const onAny = this.hooks?.onCollision ? (a: string, b: string) => this.hooks?.onCollision?.({ a, b }) : undefined;
+      const onStart = (this.hooks as any)?.onCollisionStart ? (a: string, b: string) => (this.hooks as any).onCollisionStart({ a, b }) : undefined;
+      const onEnd = (this.hooks as any)?.onCollisionEnd ? (a: string, b: string) => (this.hooks as any).onCollisionEnd({ a, b }) : undefined;
+      this.physics.enableCollisionEvents(onAny ?? (() => {}), onStart, onEnd);
+    }
+  }
+
+  disablePhysics() {
+    if (!this.physicsEnabled) return;
+    try { this.physics?.dispose(); } catch {}
+    this.physics = null;
+    this.physicsEnabled = false;
+  }
+
+  isPhysicsEnabled(): boolean {
+    return this.physicsEnabled;
+  }
+
+  addRigidBody(entityId: string, body?: RigidBodyOptions, collider?: PhysicsColliderOptions) {
+    if (!this.physicsEnabled || !this.physics) {
+      throw new Error("Physics is not enabled. Call enablePhysics() first.");
+    }
+    this.physics.addRigidBody(entityId, body, collider);
+  }
+
+  /** Set linear velocity for a rigid body by entity id. */
+  setBodyLinearVelocity(entityId: string, velocity: Vec3) {
+    if (!this.physicsEnabled || !this.physics) return;
+    (this.physics as any).setLinearVelocity(entityId, velocity);
+  }
+  /** Get linear velocity for a rigid body by entity id (if available). */
+  getBodyLinearVelocity(entityId: string): Vec3 | null {
+    if (!this.physicsEnabled || !this.physics) return null;
+    const fn = (this.physics as any).getLinearVelocity as ((id: string) => Vec3 | null) | undefined;
+    return fn ? fn(entityId) : null;
+  }
+
+  // --- Voxel physics config ---
+  setVoxelPhysicsConfig(config: Partial<{ chunkSize: number; buildCoarse: boolean; buildMicro: boolean }>) {
+    this.voxelPhysicsConfig = { ...this.voxelPhysicsConfig, ...config };
+  }
+
+  setBlockMaterialPresets(presets: Record<number, { friction?: number; restitution?: number }>) {
+    this.blockMaterialPresets = { ...presets };
+  }
+
+  // Build/refresh terrain heightfield collider from a grid of heights (y-up). Origin at (ox,0,oz)
+  upsertTerrainHeightfield(id: string, heights: Float32Array, rows: number, cols: number, cellSize = 1, origin: [number, number]) {
+    if (!this.physicsEnabled || !this.physics) return;
+    // Hash for diff updates
+    const hash = this.hashGeometry(heights, new Uint16Array([rows, cols]));
+    const prev = this.heightfieldCache.get(id);
+    if (prev && prev.hash === hash) return;
+    const scale = { x: cellSize, y: 1, z: cellSize };
+    this.physics.upsertHeightfieldCollider(`hf:${id}`, `hf-body:${id}`, rows, cols, heights, scale, { bodyPosition: [origin[0], 0, origin[1]] });
+    this.heightfieldCache.set(id, { rows, cols, scale, hash });
+  }
+
+  // Convenience: build heightfield from a generated heightmap (size==rows==cols), using defaultHeightFn-compatible options
+  upsertTerrainHeightfieldFromGenerator(id: string, rows: number, cols: number, cellSize: number, origin: [number, number], heightFn: (x: number, z: number) => number) {
+    const heights = new Float32Array(rows * cols);
+    for (let z = 0; z < cols; z++) {
+      for (let x = 0; x < rows; x++) {
+        heights[x + z * rows] = heightFn(origin[0] + x, origin[1] + z);
+      }
+    }
+    this.upsertTerrainHeightfield(id, heights, rows, cols, cellSize, origin);
+  }
+
+  private rebuildCoarsePhysicsAroundBlock(block: [number, number, number]) {
+    if (!this.physics || !this.blockAccessor || !this.voxelPhysicsConfig.buildCoarse) return;
+    const cs = Math.max(1, Math.floor(this.voxelPhysicsConfig.chunkSize));
+    const ox = Math.floor(block[0] / cs) * cs;
+    const oy = Math.floor(block[1] / cs) * cs;
+    const oz = Math.floor(block[2] / cs) * cs;
+    // Sample blocks via accessor
+    const blocks: any[] = new Array(cs * cs * cs);
+    for (let z = 0; z < cs; z++) {
+      for (let y = 0; y < cs; y++) {
+        for (let x = 0; x < cs; x++) {
+          const b = this.blockAccessor(ox + x, oy + y, oz + z) as Block | undefined;
+          const idx = x + y * cs + z * cs * cs;
+          blocks[idx] = (b && b.kind === "solid") ? { kind: "solid", materialId: (b as any).materialId } : { kind: "air" };
+        }
+      }
+    }
+    const quads = greedyMeshCoarse({ size: cs, blocks });
+    // Podziel quady według materialId aby nadać różne materiały colliderom
+    const byMaterial = new Map<number, any[]>();
+    for (const q of quads as any[]) {
+      const m = q.material ?? 0;
+      const arr = byMaterial.get(m) ?? [];
+      arr.push(q);
+      byMaterial.set(m, arr);
+    }
+    const baseId = `chunk:${ox},${oy},${oz}`;
+    const prev = this.chunkColliderHashes.get(baseId) ?? new Map<number, string>();
+    const next = new Map<number, string>();
+    // Utwórz/aktualizuj per-materiał collider tylko jeśli hash geometrii się zmienił
+    for (const [mat, qs] of byMaterial.entries()) {
+      const { positions, indices } = this.coarseQuadsToGeometry(qs);
+      const vertexCount = positions.length / 3;
+      const tris = new Float32Array(vertexCount * 3);
+      for (let i = 0; i < vertexCount; i++) {
+        tris[i * 3 + 0] = positions[i * 3 + 0] + ox;
+        tris[i * 3 + 1] = positions[i * 3 + 1] + oy;
+        tris[i * 3 + 2] = positions[i * 3 + 2] + oz;
+      }
+      const hash = this.hashGeometry(tris, indices as any);
+      const colliderId = `${baseId}#m:${mat}`;
+      next.set(mat, hash);
+      if (prev.get(mat) === hash) {
+        continue; // bez zmian
+      }
+      const preset = this.blockMaterialPresets[mat] ?? {};
+      this.physics.upsertTrimeshCollider(colliderId, baseId, tris, indices as any, { friction: preset.friction, restitution: preset.restitution });
+    }
+    // Usuń collidery materiałów, których już nie ma
+    for (const mat of prev.keys()) {
+      if (!next.has(mat)) {
+        const colliderId = `${baseId}#m:${mat}`;
+        this.physics.removeCollider(colliderId);
+      }
+    }
+    if (next.size > 0) this.chunkColliderHashes.set(baseId, next); else { this.chunkColliderHashes.delete(baseId); try { this.physics.removeRigidBody(baseId); } catch {} }
+  }
+
+  private hashGeometry(positions: Float32Array, indices: Uint16Array | Uint32Array | number[]): string {
+    // FNV-1a 32-bit
+    let h = 0x811c9dc5 | 0;
+    const mix = (x: number) => { h ^= x; h = Math.imul(h, 0x01000193); h |= 0; };
+    // Hash position floats as their bit patterns
+    const view = new Uint32Array(positions.buffer, positions.byteOffset, positions.length);
+    for (let i = 0; i < view.length; i++) mix(view[i] | 0);
+    // Hash indices
+    if (indices instanceof Uint16Array || indices instanceof Uint32Array) {
+      for (let i = 0; i < indices.length; i++) mix((indices[i] as number) | 0);
+    } else {
+      const arr = indices as number[];
+      for (let i = 0; i < arr.length; i++) mix(arr[i] | 0);
+    }
+    // Finalize
+    h >>>= 0;
+    return `h${h.toString(16)}`;
+  }
+
+  // Build a static collider from a mesh geometry (world-space)
+  addStaticMeshCollider(entityId: string, geometry: { vertices: Float32Array; indices: Uint16Array | Uint32Array }, params?: { restitution?: number; friction?: number }) {
+    if (!this.physicsEnabled || !this.physics) throw new Error("Physics not enabled");
+    // vertices in engine are interleaved; accept either interleaved or pure triangle positions here
+    const v = geometry.vertices;
+    const floatsPerVertex = 8;
+    const positions = v.length % 3 === 0 ? v : (() => {
+      const out = new Float32Array((v.length / floatsPerVertex) * 3);
+      for (let i = 0, j = 0; i < v.length; i += floatsPerVertex, j += 3) {
+        out[j + 0] = v[i + 0];
+        out[j + 1] = v[i + 1];
+        out[j + 2] = v[i + 2];
+      }
+      return out;
+    })();
+    this.physics.addStaticTrimeshCollider(entityId, positions, geometry.indices, params);
+  }
+
+  removeRigidBody(entityId: string) {
+    if (!this.physicsEnabled || !this.physics) return;
+    this.physics.removeRigidBody(entityId);
+  }
+
+  setKinematicTarget(entityId: string, position?: Vec3, rotationEuler?: Vec3) {
+    if (!this.physicsEnabled || !this.physics) return;
+    this.physics.setKinematicTarget(entityId, position, rotationEuler);
+  }
+
+  // Build static collider from coarse voxel chunk using greedy meshing
+  addStaticVoxelColliderFromChunk(entityId: string, chunk: { size: number; blocks: any[] }, params?: { restitution?: number; friction?: number }) {
+    if (!this.physicsEnabled || !this.physics) throw new Error("Physics not enabled");
+    const quads = greedyMeshCoarse({ size: chunk.size, blocks: chunk.blocks.map((b: any) => (b.kind === "micro" ? (b.uniformMaterialId != null ? { kind: "micro", uniformMaterialId: b.uniformMaterialId } : { kind: "air" }) : b)) });
+    const { positions, indices } = this.coarseQuadsToGeometry(quads);
+    // Extract positions (interleaved stride 8 -> xyz every 8 floats)
+    const vertexCount = positions.length / 3;
+    const tris = new Float32Array(vertexCount * 3);
+    for (let i = 0; i < vertexCount; i++) {
+      tris[i * 3 + 0] = positions[i * 3 + 0];
+      tris[i * 3 + 1] = positions[i * 3 + 1];
+      tris[i * 3 + 2] = positions[i * 3 + 2];
+    }
+    this.physics.addStaticTrimeshCollider(entityId, tris, (indices as any), params);
+  }
+
+  // Compute world-space geometry for an entity descriptor
+  private async computeEntityWorldGeometry(ent: any, assetBaseUrl?: string): Promise<MeshGeometry> {
+    const geom = await (async () => {
+      if (ent.mesh?.uri) {
+        const url = this.resolveAssetUrl(assetBaseUrl, ent.mesh.uri);
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Failed to fetch mesh ${url}`);
+        const data = await res.json();
+        return createGeometryFromAsset(data);
+      }
+      switch (ent.primitive) {
+        case "plane": return createPlaneGeometry();
+        case "sphere": return createSphereGeometry();
+        case "cylinder": return createCylinderGeometry();
+        case "cone": return createConeGeometry();
+        case "torus": return createTorusGeometry();
+        case "cube":
+        default: return createCubeGeometry();
+      }
+    })();
+    // Apply entity transform to positions/normals
+    const model = mat4.create();
+    mat4.translate(model, model, ent.transform.position);
+    mat4.rotateX(model, model, ent.transform.rotation[0]);
+    mat4.rotateY(model, model, ent.transform.rotation[1]);
+    mat4.rotateZ(model, model, ent.transform.rotation[2]);
+    mat4.scale(model, model, ent.transform.scale);
+    return transformGeometry(geom, model);
+  }
+
+  private resolveAssetUrl(assetBaseUrl: string | undefined, uri: string): string {
+    if (/^(https?:)?\/\//i.test(uri) || uri.startsWith("/")) return uri;
+    if (!assetBaseUrl) return uri;
+    const trimmedBase = assetBaseUrl.replace(/\/+$/g, "");
+    const trimmedUri = uri.replace(/^\/+/, "");
+    return `${trimmedBase}/${trimmedUri}`;
+  }
+
   setPlaybackActive(active: boolean) {
     this.playbackActive = active;
     this.scene?.setPlaybackActive(active);
@@ -412,6 +735,10 @@ export class Engine {
   // New: overlay selection API
   setSelectedBlock(block: [number, number, number] | null) {
     this.overlayBlock = block;
+  }
+
+  setOverlayAabb(aabb: { min: [number, number, number]; max: [number, number, number] } | null) {
+    this.overlayAabb = aabb;
   }
 
   setOverlayColor(color: [number, number, number, number]) {
@@ -519,6 +846,7 @@ export class Engine {
     ensureMicro?: (x: number, y: number, z: number) => number | null;
     setMicroCell?: (x: number, y: number, z: number, mx: number, my: number, mz: number, materialId: number) => void;
     clearMicroCell?: (x: number, y: number, z: number, mx: number, my: number, mz: number) => void;
+    collapseMicroIfUniform?: (x: number, y: number, z: number) => void;
   } = {};
 
   setEditingCallbacks(callbacks: Partial<typeof this.editCallbacks>) {
@@ -549,6 +877,10 @@ export class Engine {
   removeBlockAt(block: [number, number, number]) {
     this.editCallbacks.setAir?.(block[0], block[1], block[2]);
     this.requestVoxelRebuildAround(block);
+    // Physics: rebuild chunk collider
+    if (this.physicsEnabled && this.physics) {
+      this.rebuildCoarsePhysicsAroundBlock(block);
+    }
   }
 
   // Paint a single micro cell (ensuring micro exists)
@@ -560,6 +892,9 @@ export class Engine {
     if (handle == null) return;
     this.editCallbacks.setMicroCell?.(block[0], block[1], block[2], mx, my, mz, materialId);
     this.requestVoxelRebuildAround(block);
+    if (this.physicsEnabled && this.physics && this.voxelPhysicsConfig.buildMicro) {
+      // micro collider will be rebuilt inside upsertMicroFromContainer
+    }
   }
 
   // Erase a micro cell if present
@@ -568,6 +903,15 @@ export class Engine {
     const my = Math.floor(cell / MICRO_RES) % MICRO_RES;
     const mz = Math.floor(cell / (MICRO_RES * MICRO_RES));
     this.editCallbacks.clearMicroCell?.(block[0], block[1], block[2], mx, my, mz);
+    this.requestVoxelRebuildAround(block);
+    if (this.physicsEnabled && this.physics && this.voxelPhysicsConfig.buildMicro) {
+      // micro collider removed in removeMicroRenderable when geometry cleared
+    }
+  }
+
+  // Collapse a micro block at (x,y,z) to solid/air if uniform/empty
+  collapseMicroIfUniformAt(block: [number, number, number]) {
+    this.editCallbacks.collapseMicroIfUniform?.(block[0], block[1], block[2]);
     this.requestVoxelRebuildAround(block);
   }
 
@@ -652,6 +996,21 @@ export class Engine {
     const quads = greedyMeshMicro(sampler, neighbors);
     const { positions, normals, uvs, indices } = this.microQuadsToGeometry(quads);
 
+    // Auto: build/update micro static collider if physics enabled and block is intended static
+    if (this.physicsEnabled && this.physics) {
+      try {
+        // Convert interleaved vertex positions to Float32Array of positions
+        const vertexCount = positions.length / 3;
+        const tris = new Float32Array(vertexCount * 3);
+        for (let i = 0; i < vertexCount; i++) {
+          tris[i * 3 + 0] = positions[i * 3 + 0] + block[0];
+          tris[i * 3 + 1] = positions[i * 3 + 1] + block[1];
+          tris[i * 3 + 2] = positions[i * 3 + 2] + block[2];
+        }
+        this.physics.addStaticTrimeshCollider(`micro:${block[0]},${block[1]},${block[2]}`, tris, (indices as any), { friction: 0.6 });
+      } catch {}
+    }
+
     // Create GPU buffers
     // Interleave into one Float32Array matching VERTEX_BYTE_STRIDE (pos, normal, uv)
     const vertexCount = positions.length / 3;
@@ -724,10 +1083,46 @@ export class Engine {
       try { (old as any).uniformBuffer?.destroy(); } catch {}
       this.microRenderables.splice(idx, 1);
     }
+    // Remove micro static collider if present
+    if (this.physicsEnabled && this.physics) {
+      try { this.physics.removeRigidBody(`micro:${block[0]},${block[1]},${block[2]}`); } catch {}
+    }
   }
 
   getMetrics(): EngineMetrics {
     return this.metrics;
+  }
+
+  // --- Camera follow API ---
+  /** Follow an entity by id; pass null to disable. */
+  setCameraFollowTarget(entityId: string | null, params?: Partial<FollowParams>) {
+    this.followTargetId = entityId ?? null;
+    if (params) this.followParams = { ...this.followParams, ...params };
+  }
+  /** Configure follow parameters while keeping current target. */
+  setCameraFollowParams(params: Partial<FollowParams>) {
+    this.followParams = { ...this.followParams, ...params };
+  }
+
+  // --- Dynamic entities convenience API (forwarded to Scene) ---
+  async addEntity(descriptor: SceneEntityDescriptor) {
+    if (!this.scene) throw new Error("Scene not initialized");
+    await this.scene.addEntityDynamic(descriptor as any);
+  }
+  removeEntity(entityId: string) {
+    if (!this.scene) return;
+    this.scene.removeEntity(entityId);
+  }
+  async updateEntity(entityId: string, options: any) {
+    if (!this.scene) return;
+    await (this.scene as any).updateEntity(entityId, options);
+  }
+  getEntityTransform(entityId: string): { position: Vec3; rotation: Vec3; scale: Vec3 } | null {
+    if (!this.scene) return null;
+    const e = (this.scene as any).getEntityById(entityId) as RenderEntity | undefined;
+    if (!e) return null;
+    const t = e.descriptor.transform as any;
+    return { position: [...t.position], rotation: [...t.rotation], scale: [...t.scale] } as any;
   }
 
   private setupMicroWorker(customWorker: Worker | null) {
@@ -916,10 +1311,20 @@ export class Engine {
       this.onWindowResize = null;
     }
 
+    // Remove branding overlay if present
+    try { this.brandingCleanup?.(); } catch {} finally { this.brandingCleanup = null; }
+
     // Terminate worker if present
     this.microManager?.dispose();
     this.microWorker = null;
     this.useMicroWorker = false;
+
+    // Dispose physics
+    if (this.physics) {
+      try { this.physics.dispose(); } catch {}
+      this.physics = null;
+      this.physicsEnabled = false;
+    }
   }
 
   setMicroMeshingEnabled(enabled: boolean) {
@@ -1076,7 +1481,32 @@ export class Engine {
     // Overlay
     const tMainEnd = performance.now();
     this.lastTimings.drawMainMs = tMainEnd - tDrawStart;
-    if (this.overlayBlock) {
+    if (this.overlayAabb) {
+      const tOverlayStart = performance.now();
+      const vp = vpOnce;
+      const min = this.overlayAabb.min;
+      const max = this.overlayAabb.max;
+      const sizeX = Math.max(0.0001, (max[0] - min[0] + 1) * this.overlayScale);
+      const sizeY = Math.max(0.0001, (max[1] - min[1] + 1) * this.overlayScale);
+      const sizeZ = Math.max(0.0001, (max[2] - min[2] + 1) * this.overlayScale);
+      const centerX = min[0] + (max[0] - min[0] + 1) * 0.5;
+      const centerY = min[1] + (max[1] - min[1] + 1) * 0.5;
+      const centerZ = min[2] + (max[2] - min[2] + 1) * 0.5;
+      const model = this.modelScratch;
+      mat4.identity(model);
+      mat4.translate(model, model, [centerX, centerY, centerZ]);
+      mat4.scale(model, model, [sizeX, sizeY, sizeZ]);
+      const mvp = mat4.multiply(this.mvpScratch, vp as unknown as mat4, model) as unknown as Float32Array;
+      this.device.queue.writeBuffer(this.overlayMvpBuffer, 0, (mvp as unknown as Float32Array).buffer, 0, 64);
+      renderPass.setPipeline(this.overlayPipeline);
+      renderPass.setVertexBuffer(0, this.overlayVertexBuffer);
+      renderPass.setIndexBuffer(this.overlayIndexBuffer, "uint16");
+      renderPass.setBindGroup(1, this.overlayBindGroup);
+      renderPass.drawIndexed(this.overlayIndexCount, 1, 0, 0, 0);
+      drawCalls += 1;
+      const tOverlayEnd = performance.now();
+      this.lastTimings.overlayMs = tOverlayEnd - tOverlayStart;
+    } else if (this.overlayBlock) {
       const tOverlayStart = performance.now();
       const vp = vpOnce;
       const model = this.modelScratch;

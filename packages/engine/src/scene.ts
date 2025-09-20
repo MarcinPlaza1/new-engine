@@ -574,6 +574,7 @@ export class Scene {
     };
 
     this.entities.set(descriptor.id, entity);
+
   }
 
   private async resolveGeometry(
@@ -641,6 +642,15 @@ export class Scene {
     entity.uniformBuffer.destroy();
     if (entity.instanceBuffer) entity.instanceBuffer.destroy();
     this.entities.delete(entityId);
+  }
+
+  // Minimal transform mutator used by physics sync
+  setEntityTransform(entityId: string, t: { position?: TransformData["position"]; rotation?: TransformData["rotation"]; scale?: TransformData["scale"] }) {
+    const entity = this.entities.get(entityId);
+    if (!entity) return;
+    if (t.position) entity.descriptor.transform.position = [...t.position] as any;
+    if (t.rotation) entity.descriptor.transform.rotation = [...t.rotation] as any;
+    if (t.scale) entity.descriptor.transform.scale = [...t.scale] as any;
   }
 
   getEntityById(entityId: string): RenderEntity | undefined {

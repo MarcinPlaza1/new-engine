@@ -17,4 +17,7 @@ export interface EngineHooks {
   onFrame?: (deltaTime: number) => void;
   onResize?: (size: { width: number; height: number }) => void;
   onAssetLoadFailed?: (info: { entityId: string; mesh: MeshReference; error: Error }) => void;
+  onCollision?: (info: { a: string; b: string }) => void;
+  onCollisionStart?: (info: { a: string; b: string }) => void;
+  onCollisionEnd?: (info: { a: string; b: string }) => void;
 }
