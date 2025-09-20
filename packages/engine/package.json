@@ -1,0 +1,26 @@
+{
+  "name": "@ugc/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --dts --format esm,cjs",
+    "lint": "eslint \"src/**/*.{ts,tsx}\"",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ugc/types": "^0.1.0",
+    "@ugc/voxels": "^0.1.0",
+    "gl-matrix": "^3.4.3"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.65",
+    "vitest": "^1.6.0",
+    "tsup": "^7.2.0",
+    "typescript": "^5.4.0"
+  }
+}

@@ -1,0 +1,210 @@
+name: Publish Experience
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ugc
+          POSTGRES_PASSWORD: ugc
+          POSTGRES_DB: ugc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ugc"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PGHOST: localhost
+      PGUSER: ugc
+      PGPASSWORD: ugc
+      PGDATABASE: ugc
+      REDIS_URL: redis://localhost:6379
+      PORT: 4000
+      ASSET_STORAGE_PATH: ${{ runner.temp }}/storage
+      API_BASE_URL: http://localhost:4000/api
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Postgres client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client jq
+
+      - name: Wait for Postgres
+        run: |
+          for i in {1..10}; do
+            if pg_isready -h "$PGHOST" -p 5432 -U "$PGUSER"; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Postgres did not become ready in time" >&2
+          exit 1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build API
+        run: npm run build -w @ugc/api
+
+      - name: Start API
+        run: |
+          node apps/api/dist/main.js &
+          echo $! > api.pid
+
+      - name: Wait for API
+        run: npx --yes wait-on tcp:4000
+
+      - name: Publish assets via asset-pipeline
+        id: publish
+        run: |
+          set -e
+          cargo run --manifest-path services/asset-pipeline/Cargo.toml -- publish \
+            --input apps/runtime/public/assets \
+            --experience-id exp-ci-${GITHUB_RUN_NUMBER} \
+            --owner-id acc-001 \
+            --title "CI Auto Build" \
+            --tag ci \
+            --tag automated \
+            --thumbnail-url /static/thumbnails/exp-ci.png \
+            --play-url https://runtime.local/experiences/exp-ci \
+            --version ${GITHUB_RUN_NUMBER} \
+            --api-url ${API_BASE_URL} | tee /tmp/publish.log
+          BUILD_ID=$(grep -o 'build-[A-Za-z0-9-]*' /tmp/publish.log | head -n 1)
+          if [ -z "$BUILD_ID" ]; then
+            echo "Failed to parse build id" >&2
+            exit 1
+          fi
+          echo "build-id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for build completion
+        if: steps.publish.outputs.build-id != ''
+        run: |
+          set -e
+          for i in {1..10}; do
+            STATUS=$(curl -sf ${API_BASE_URL}/publishing/experiences/${{ steps.publish.outputs.build-id }} | jq -r '.status')
+            echo "Build status: $STATUS"
+            if [ "$STATUS" = "completed" ]; then
+              exit 0
+            fi
+            if [ "$STATUS" = "failed" ]; then
+              echo "Build failed" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Build did not finish in time" >&2
+          exit 1
+
+      - name: Run simulation smoke test
+        run: |
+          set -e
+          cat <<'JSON' > simulation-payload.json
+          {
+            "sceneDescriptor": {
+              "id": "ci-scene",
+              "name": "CI Smoke Scene",
+              "experienceId": "exp-ci-smoke",
+              "entities": [
+                {
+                  "id": "entity-ci",
+                  "name": "CI Cube",
+                  "primitive": "cube",
+                  "transform": {
+                    "position": [0, 0.5, 0],
+                    "rotation": [0, 0, 0],
+                    "scale": [1, 1, 1]
+                  }
+                }
+              ]
+            },
+            "scripts": [
+              {
+                "id": "script-ci",
+                "name": "Rotate",
+                "code": "export function onUpdate(dt, entity) { entity.rotateY(dt * 0.5); }"
+              }
+            ],
+            "entrySceneId": "ci-scene",
+            "options": { "ticks": 120, "timeoutMs": 4000 }
+          }
+          JSON
+          SIMULATION_ID=$(curl -sf -X POST "${API_BASE_URL}/publishing/simulations" -H "Content-Type: application/json" --data-binary @simulation-payload.json | jq -r '.id')
+          echo "Simulation id: $SIMULATION_ID"
+          if [ -z "$SIMULATION_ID" ] || [ "$SIMULATION_ID" = "null" ]; then
+            echo "Failed to queue simulation" >&2
+            exit 1
+          fi
+          for i in {1..10}; do
+            SIMULATION_PAYLOAD=$(curl -sf "${API_BASE_URL}/publishing/simulations/$SIMULATION_ID")
+            STATUS=$(echo "$SIMULATION_PAYLOAD" | jq -r '.status')
+            echo "Simulation status: $STATUS"
+            if [ "$STATUS" = "passed" ]; then
+              echo "$SIMULATION_PAYLOAD" > simulation-summary.json
+              break
+            fi
+            if [ "$STATUS" = "failed" ]; then
+              echo "$SIMULATION_PAYLOAD" > simulation-summary.json
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ ! -f simulation-summary.json ]; then
+            echo "Simulation did not finish in time" >&2
+            exit 1
+          fi
+          LOGS_URL=$(jq -r '.logsUrl // empty' simulation-summary.json)
+          METRICS_URL=$(jq -r '.metricsUrl // empty' simulation-summary.json)
+          SNAPSHOT_URL=$(jq -r '.snapshotUrl // empty' simulation-summary.json)
+          if [ -n "$LOGS_URL" ]; then
+            curl -sf "http://localhost:4000${LOGS_URL}" > /dev/null
+          fi
+          if [ -n "$METRICS_URL" ]; then
+            curl -sf "http://localhost:4000${METRICS_URL}" > /dev/null
+          fi
+          if [ -n "$SNAPSHOT_URL" ]; then
+            curl -sf "http://localhost:4000${SNAPSHOT_URL}" > /dev/null
+          fi
+      - name: Kill API
+        if: always()
+        run: |
+          if [ -f api.pid ]; then
+            kill $(cat api.pid) || true
+          fi
+
+      - name: Upload published bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-assets
+          path: |
+            ${{ env.ASSET_STORAGE_PATH }}/builds
+            ${{ env.ASSET_STORAGE_PATH }}/simulations

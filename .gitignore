@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+.eslintcache
+.next/
+.DS_Store
+coverage/
+*.log
+packages/wasm/pkg/

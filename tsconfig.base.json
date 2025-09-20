@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "ESNext",
+    "moduleResolution": "Node",
+    "lib": ["DOM", "DOM.Iterable", "ES2021"],
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "strict": true,
+    "baseUrl": ".",
+    "paths": {
+      "@ugc/engine": ["packages/engine/src"],
+      "@ugc/state": ["packages/state/src"],
+      "@ugc/ui": ["packages/ui/src"],
+      "@ugc/wasm": ["packages/wasm/pkg"],
+      "@ugc/types": ["packages/types/src"],
+      "@ugc/voxels": ["packages/voxels/src"],
+      "@ugc/shared/*": ["packages/*/src"]
+    }
+  }
+}

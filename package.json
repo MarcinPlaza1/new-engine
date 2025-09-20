@@ -1,0 +1,24 @@
+{
+  "name": "ugc-platform",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "services/*"
+  ],
+  "scripts": {
+    "dev:editor": "npm --workspace @ugc/editor run dev",
+    "dev:api": "npm --workspace @ugc/api run start:dev",
+    "dev:runtime": "npm --workspace @ugc/runtime run dev",
+    "build": "npm run build -w @ugc/editor && npm run build -w @ugc/runtime && npm run build -w @ugc/api",
+    "lint": "npm run lint -w @ugc/editor && npm run lint -w @ugc/runtime && npm run lint -w @ugc/api",
+    "test:api": "npm run test -w @ugc/api",
+    "test:state": "npm run test -w @ugc/state",
+    "test:voxels": "npm run test -w @ugc/voxels",
+    "cleanup:storage": "node scripts/cleanup-storage.js"
+  },
+  "dependencies": {
+    "@webgpu/types": "^0.1.65"
+  }
+}

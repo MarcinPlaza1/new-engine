@@ -1,0 +1,5 @@
+---
+description: do not use any
+globs:
+alwaysApply: true
+---
