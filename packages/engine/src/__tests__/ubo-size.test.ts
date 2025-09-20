@@ -54,7 +54,7 @@ class CapturingDevice implements GPUDevice {
 }
 
 describe("UBO size compatibility", () => {
-  it("Scene entity uniform buffer equals UNIFORM_BUFFER_SIZE and write fills 64 floats", async () => {
+  it("Scene entity uniform buffer equals UNIFORM_BUFFER_SIZE and write fills 44 floats", async () => {
     const device = new CapturingDevice();
     const camera = new PerspectiveCamera();
     camera.aspect = 1;
@@ -63,15 +63,15 @@ describe("UBO size compatibility", () => {
 
     await scene.load({ id: "s", name: "s", entities: [ { id: "e", name: "e", primitive: "cube", transform: { position: [0,0,0], rotation: [0,0,0], scale: [1,1,1] }, script: "" } ] });
 
-    // One uniform buffer created for the entity; size should be 64*4
-    expect(device.createdUniformSizes.some((sz) => sz === 64 * 4)).toBe(true);
+    // One uniform buffer created for the entity; size should be 44*4 (scene data moved to shared UBO)
+    expect(device.createdUniformSizes.some((sz) => sz === 44 * 4)).toBe(true);
 
-    // After update, queue.writeBuffer should receive a 64-float array buffer
+    // After update, queue.writeBuffer should receive a 44-float array buffer
     scene.update(0);
     const last = device.queue.lastWrite as ArrayBuffer | ArrayBufferView | undefined;
     expect(last).toBeTruthy();
     const byteLength = (last as ArrayBufferView).byteLength ?? (last as ArrayBuffer).byteLength;
-    expect(byteLength).toBe(64 * 4);
+    expect(byteLength).toBe(44 * 4);
   });
 });
 

@@ -39,7 +39,7 @@ class FakeDevice implements GPUDevice {
 }
 
 describe("Instancing API", () => {
-  it("creates instance buffer with 224-byte stride and sets instanceCount", async () => {
+  it("creates instance buffer with 176-byte stride and sets instanceCount", async () => {
     const device = new FakeDevice();
     const camera = new PerspectiveCamera();
     camera.aspect = 1;
@@ -50,9 +50,55 @@ describe("Instancing API", () => {
       { transform: { position: [1,0,0], rotation: [0,0,0], scale: [1,1,1] } },
       { transform: { position: [2,0,0], rotation: [0,0,0], scale: [1,1,1] } },
     ]);
-    // Find the last created VERTEX buffer with size multiple of 224 * 3
-    const vb = device.buffers.find(b => (b.usage & (globalThis as any).GPUBufferUsage.VERTEX) !== 0 && b.size % 224 === 0 && b.size >= 224 * 3);
+    // Find the last created VERTEX buffer with size multiple of 176 * 3
+    const vb = device.buffers.find(b => (b.usage & (globalThis as any).GPUBufferUsage.VERTEX) !== 0 && b.size % 176 === 0 && b.size >= 176 * 3);
     expect(vb).toBeTruthy();
+  });
+
+  it("uses world-space aggregate bounds for culling (no double transform)", async () => {
+    const device = new FakeDevice();
+    const camera = new PerspectiveCamera();
+    camera.aspect = 1;
+    const scene = new Scene({ device, bindGroupLayout: {} as GPUBindGroupLayout } as any, camera);
+    // Place base entity far away, outside frustum
+    await scene.load({ id: "s", name: "s", entities: [ { id: "cube", name: "cube", primitive: "cube", transform: { position: [1000,0,0], rotation: [0,0,0], scale: [1,1,1] }, script: "" } ] });
+    // Instances near the origin should still be visible
+    scene.setInstances("cube", [
+      { transform: { position: [0,0,0], rotation: [0,0,0], scale: [1,1,1] } },
+      { transform: { position: [1,0,0], rotation: [0,0,0], scale: [1,1,1] } },
+    ]);
+    scene.update(0);
+    const visible1 = Array.from(scene.getRenderables()).map((r: any) => r.descriptor.id);
+    expect(visible1).toContain("cube");
+
+    // Move instances far away; now it should be culled
+    scene.setInstances("cube", [
+      { transform: { position: [500,500,500], rotation: [0,0,0], scale: [1,1,1] } },
+    ]);
+    scene.update(0);
+    const visible2 = Array.from(scene.getRenderables()).map((r: any) => r.descriptor.id);
+    expect(visible2).not.toContain("cube");
+  });
+
+  it("recomputes instance bounds after geometry update", async () => {
+    const device = new FakeDevice();
+    const camera = new PerspectiveCamera();
+    camera.aspect = 1;
+    const scene = new Scene({ device, bindGroupLayout: {} as GPUBindGroupLayout } as any, camera);
+    await scene.load({ id: "s", name: "s", entities: [ { id: "e", name: "e", primitive: "cube", transform: { position: [0,0,0], rotation: [0,0,0], scale: [1,1,1] }, script: "" } ] });
+    // Put one instance at origin
+    scene.setInstances("e", [ { transform: { position: [0,0,0], rotation: [0,0,0], scale: [1,1,1] } } ]);
+    // Force culling to run and record previous sphere radius
+    scene.update(0);
+    const before = (scene as any).getEntityById("e");
+    const prevRadius = before.instanceWorldSphere.radius;
+
+    // Change primitive to a plane (Y extent collapses), bounds must change
+    await (scene as any).updateEntity("e", { primitive: "plane" });
+    scene.update(0);
+    const after = (scene as any).getEntityById("e");
+    // Instance world sphere should be recomputed based on new geometry bounds
+    expect(after.instanceWorldSphere.radius).not.toBe(prevRadius);
   });
 });
 

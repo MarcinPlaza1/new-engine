@@ -10,6 +10,11 @@ const resolvePkg = (pkg: string) => path.resolve(__dirname, `../../packages/${pk
 
 export default defineConfig({
   plugins: [react()],
+  test: {
+    environment: "jsdom",
+    globals: true,
+    setupFiles: [],
+  },
   server: {
     port: 5183,
     host: "0.0.0.0",

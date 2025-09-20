@@ -36,10 +36,40 @@ function buildGeometryFromQuads(quads: any[]) {
       verts.push(p);
     }
     for (const p of verts) { positions.push(p[0], p[1], p[2]); normals.push(normal[0], normal[1], normal[2]); }
-    uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+    const ao = (q.ao ?? [1,1,1,1]) as [number, number, number, number];
+    uvs.push(0, ao[0], 1, ao[1], 1, ao[2], 0, ao[3]);
     if (q.flip) indices.push(baseIndex + 0, baseIndex + 1, baseIndex + 2, baseIndex + 0, baseIndex + 2, baseIndex + 3);
     else indices.push(baseIndex + 0, baseIndex + 2, baseIndex + 1, baseIndex + 0, baseIndex + 3, baseIndex + 2);
     baseIndex += 4;
+  }
+  // Smooth normals across coincident vertices to reduce seams
+  {
+    const vertexCount = positions.length / 3;
+    const sums = new Map<string, [number, number, number, number]>();
+    for (let vi = 0; vi < vertexCount; vi++) {
+      const px = positions[vi * 3 + 0];
+      const py = positions[vi * 3 + 1];
+      const pz = positions[vi * 3 + 2];
+      const key = `${px},${py},${pz}`;
+      const nx = normals[vi * 3 + 0];
+      const ny = normals[vi * 3 + 1];
+      const nz = normals[vi * 3 + 2];
+      const prev = sums.get(key);
+      if (prev) { prev[0] += nx; prev[1] += ny; prev[2] += nz; prev[3] += 1; }
+      else { sums.set(key, [nx, ny, nz, 1]); }
+    }
+    for (let vi = 0; vi < vertexCount; vi++) {
+      const px = positions[vi * 3 + 0];
+      const py = positions[vi * 3 + 1];
+      const pz = positions[vi * 3 + 2];
+      const key = `${px},${py},${pz}`;
+      const s = sums.get(key)!;
+      let sx = s[0], sy = s[1], sz = s[2];
+      const len = Math.hypot(sx, sy, sz) || 1;
+      normals[vi * 3 + 0] = sx / len;
+      normals[vi * 3 + 1] = sy / len;
+      normals[vi * 3 + 2] = sz / len;
+    }
   }
   return {
     positions: new Float32Array(positions),

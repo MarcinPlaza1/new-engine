@@ -12,6 +12,7 @@ export interface CoarseChunk {
 
 export interface CoarseQuad {
   x0: number; y0: number; x1: number; y1: number; d: number; axis: 0|1|2; material: MaterialId; flip: boolean;
+  ao?: [number, number, number, number];
 }
 
 export function greedyMeshCoarse(chunk: CoarseChunk): CoarseQuad[] {
@@ -41,8 +42,17 @@ export function greedyMeshCoarse(chunk: CoarseChunk): CoarseQuad[] {
         for (let j = 0; j < qdims[1]; j++) {
           const a = pos(axis, u, v, d - 1, i, j);
           const b = pos(axis, u, v, d, i, j);
-          const A = isSolid(getBlock(a[0], a[1], a[2]));
-          const B = isSolid(getBlock(b[0], b[1], b[2]));
+          const blockA = getBlock(a[0], a[1], a[2]);
+          const blockB = getBlock(b[0], b[1], b[2]);
+          // If either side is a non-uniform micro block, skip emitting a coarse face here.
+          // Micro geometry will provide correct surface without z-fighting/overlap.
+          const aIsNonUniformMicro = blockA.kind === "micro" && blockA.uniformMaterialId == null;
+          const bIsNonUniformMicro = blockB.kind === "micro" && blockB.uniformMaterialId == null;
+          if (aIsNonUniformMicro || bIsNonUniformMicro) {
+            continue;
+          }
+          const A = isSolid(blockA);
+          const B = isSolid(blockB);
           if (A[0] && !B[0]) { visible[i + j * qdims[0]] = 1; mats[i + j * qdims[0]] = A[1]; }
           else if (!A[0] && B[0]) { visible[i + j * qdims[0]] = 2; mats[i + j * qdims[0]] = B[1]; }
         }
@@ -72,7 +82,32 @@ export function greedyMeshCoarse(chunk: CoarseChunk): CoarseQuad[] {
             h++;
           }
           for (let dj = 0; dj < h; dj++) for (let di = 0; di < w; di++) used[(i + di) + (j + dj) * qdims[0]] = 1;
-          quads.push({ axis, d, x0: i, y0: j, x1: i + w, y1: j + h, material: mat as MaterialId, flip: side });
+          const quad: CoarseQuad = { axis, d, x0: i, y0: j, x1: i + w, y1: j + h, material: mat as MaterialId, flip: side };
+          // Per-vertex ambient occlusion using 3-sample scheme (two sides + corner) on outward side
+          const corners: Array<[number, number]> = [ [i, j], [i + w, j], [i + w, j + h], [i, j + h] ];
+          const ao: number[] = [];
+          for (let c = 0; c < 4; c++) {
+            const cu = corners[c][0];
+            const cv = corners[c][1];
+            const base: [number, number, number] = [0, 0, 0];
+            base[axis] = side ? d : (d - 1);
+            base[u] = cu;
+            base[v] = cv;
+            const dirU = (cu === i) ? -1 : 1;
+            const dirV = (cv === j) ? -1 : 1;
+            const n1: [number, number, number] = [base[0], base[1], base[2]];
+            const n2: [number, number, number] = [base[0], base[1], base[2]];
+            const nc: [number, number, number] = [base[0], base[1], base[2]];
+            n1[u] += dirU; n2[v] += dirV; nc[u] += dirU; nc[v] += dirV;
+            const occ1 = isSolid(getBlock(n1[0], n1[1], n1[2]))[0] ? 1 : 0;
+            const occ2 = isSolid(getBlock(n2[0], n2[1], n2[2]))[0] ? 1 : 0;
+            const occCorner = (occ1 === 1 && occ2 === 1) ? 1 : (isSolid(getBlock(nc[0], nc[1], nc[2]))[0] ? 1 : 0);
+            const occlusion = occ1 + occ2 + occCorner; // 0..3
+            const f = (3 - occlusion) / 3; // 1.0..0.0
+            ao.push(Math.max(0, Math.min(1, f)));
+          }
+          quad.ao = [ao[0], ao[1], ao[2], ao[3]] as [number, number, number, number];
+          quads.push(quad);
         }
       }
     }

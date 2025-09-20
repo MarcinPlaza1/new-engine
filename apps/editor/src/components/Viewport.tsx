@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Engine, type BlockAccessor } from "@ugc/engine";
-import { createChunk, setSolid, ensureMicro, resolveMicro as voxResolveMicro } from "@ugc/voxels";
+import { Engine, type BlockAccessor, OrbitController } from "@ugc/engine";
+import { generateHeightmapChunk, resolveMicro as voxResolveMicro, defaultHeightFn, type Chunk } from "@ugc/voxels";
 import type { SceneDescriptor, EngineMetrics } from "@ugc/types";
 import { useEditorStore } from "@ugc/state";
 
@@ -13,16 +13,24 @@ const MAX_ASSET_ERRORS = 4;
 export function Viewport({ scene }: ViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<Engine | null>(null);
+  const orbitRef = useRef<OrbitController | null>(null);
+  const keysRef = useRef<Record<string, boolean>>({});
   const isPlaying = useEditorStore((state) => state.isPlaying);
   const [error, setError] = useState<string | null>(null);
   const [assetErrors, setAssetErrors] = useState<string[]>([]);
   const [metrics, setMetrics] = useState<EngineMetrics | null>(null);
   const [hoverBlock, setHoverBlock] = useState<[number, number, number] | null>(null);
-  const worldRef = useRef<ReturnType<typeof createChunk> | null>(null);
+  const worldRef = useRef<Chunk | null>(null);
   const [microMode, setMicroMode] = useState(false);
+  const [showScene, setShowScene] = useState(false);
   const [hoverMicroCell, setHoverMicroCell] = useState<number | null>(null);
   const [gridOn, setGridOn] = useState(true);
   const lastMicroBlockRef = useRef<[number, number, number] | null>(null);
+  const microBlocksRef = useRef<Array<[number, number, number]>>([]);
+  // Terrain controls
+  const [terrainBaseHeight, setTerrainBaseHeight] = useState(32 * 0.35);
+  const [terrainAmplitude, setTerrainAmplitude] = useState(32 * 0.18);
+  const [terrainFrequency, setTerrainFrequency] = useState(Math.PI * 2 / 32);
   // UI controls for overlays
   const defaultBlockOverlay: [number, number, number, number] = [0.45, 0.85, 1.0, 0.25];
   const defaultMicroCellOverlay: [number, number, number, number] = [0.55, 0.9, 1.0, 0.35];
@@ -37,6 +45,7 @@ export function Viewport({ scene }: ViewportProps) {
   const [gridAlpha, setGridAlpha] = useState(defaultGridColor[3]);
   const [stressRunning, setStressRunning] = useState(false);
   const [stressResult, setStressResult] = useState<{ beforeFps: number; afterFps: number; buildMs?: number; uploadMs?: number } | null>(null);
+  const showDebugUi = useEditorStore((state) => state.showDebugUi);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -69,9 +78,26 @@ export function Viewport({ scene }: ViewportProps) {
                 return next.slice(-MAX_ASSET_ERRORS);
               });
             },
-            onFrame: () => {
+            onFrame: (dt?: number) => {
               const m = engineRef.current?.getMetrics();
               if (m) setMetrics(m);
+              const ctrl = orbitRef.current;
+              if (!ctrl || typeof dt !== "number") return;
+              const k = keysRef.current;
+              let f = 0, r = 0, u = 0;
+              if (k["KeyW"]) f += 1;
+              if (k["KeyS"]) f -= 1;
+              if (k["KeyD"]) r += 1;
+              if (k["KeyA"]) r -= 1;
+              if (k["Space"]) u += 1;
+              if (k["ShiftLeft"]) u -= 1;
+              if (k["ShiftRight"]) u -= 1;
+              if (f !== 0 || r !== 0 || u !== 0) {
+                const len = Math.hypot(f, r, u) || 1;
+                const nf = f / len, nr = r / len, nu = u / len;
+                const moveSpeed = 6.0; // units per second
+                ctrl.moveLocal(nf * moveSpeed * dt, nr * moveSpeed * dt, nu * moveSpeed * dt);
+              }
             }
           },
         });
@@ -80,15 +106,33 @@ export function Viewport({ scene }: ViewportProps) {
           return;
         }
         engineRef.current = engine;
-        if (scene) {
-          try {
-            setAssetErrors([]);
+        // Attach orbit controller to canvas
+        const controller = new OrbitController(engine.camera, canvas, {
+          minDistance: 0.5,
+          maxDistance: 256,
+          rotateSpeed: 0.3,
+          panSpeed: 0.9,
+          zoomScale: 1.06,
+        });
+        orbitRef.current = controller;
+        // Initialize stylized shading defaults (expose later via UI)
+        try {
+          engine.setStyleAmbient([0.65, 0.75, 0.95], [0.05, 0.07, 0.10], 2.0, 8.0);
+          engine.setStyleRim([0.75, 0.85, 1.0], 0.5, 0.65);
+          engine.setStyleToonSteps(6);
+        } catch {}
+        try {
+          setAssetErrors([]);
+          if (showScene && scene) {
             await engine.loadScene(scene);
-          } catch (err) {
-            if (!cancelled) {
-              console.error("Failed to load scene", err);
-              setError(err instanceof Error ? err.message : "Scene load error");
-            }
+          } else {
+            const empty: SceneDescriptor = { id: "empty", name: "Empty", entities: [] };
+            await engine.loadScene(empty);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            console.error("Failed to load scene", err);
+            setError(err instanceof Error ? err.message : "Scene load error");
           }
         }
         if (cancelled) {
@@ -96,17 +140,9 @@ export function Viewport({ scene }: ViewportProps) {
           engineRef.current = null;
           return;
         }
-        // World adapter: single 32^3 chunk with one solid and one micro block
-        const chunk = createChunk(32);
-        setSolid(chunk, 0, 0, 0, 1);
-        const microHandle = ensureMicro(chunk, 1, 0, 0);
-        const mc = voxResolveMicro(chunk, microHandle)!;
-        // Remember initial micro block position for overlay toggles
-        lastMicroBlockRef.current = [1, 0, 0];
-        // Fill a few sub-voxels in micro block
-        mc.setCell(0, 2);
-        mc.setCell(1, 2);
-        mc.setCell(2, 2);
+        // World adapter: generate a 32^3 terrain chunk with micro-detailed surface
+        const size = 32;
+        const chunk = generateHeightmapChunk({ size, baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
         worldRef.current = chunk;
         // Accessors wired into Engine
         const accessor: BlockAccessor = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= chunk.size || y >= chunk.size || z >= chunk.size)
@@ -114,8 +150,39 @@ export function Viewport({ scene }: ViewportProps) {
           : (chunk.blocks[x + y * chunk.size + z * chunk.size * chunk.size] as any);
         engine.setBlockAccessor(accessor);
         engine.setMicroResolver((handle: number) => voxResolveMicro(chunk, handle));
-        engine.upsertMicroFromContainer([1, 0, 0], mc);
+        // Upsert micro blocks for non-uniform surface renderables
+        let remembered: [number, number, number] | null = null;
+        microBlocksRef.current = [];
+        for (let z = 0; z < chunk.size; z++) {
+          for (let y = 0; y < chunk.size; y++) {
+            for (let x = 0; x < chunk.size; x++) {
+              const b = chunk.blocks[x + y * chunk.size + z * chunk.size * chunk.size] as any;
+              if (b && b.kind === "micro") {
+                const micro = voxResolveMicro(chunk, b.handle);
+                if (micro) {
+                  engine.upsertMicroFromContainer([x, y, z], micro);
+                  microBlocksRef.current.push([x, y, z]);
+                  if (!remembered) remembered = [x, y, z];
+                }
+              }
+            }
+          }
+        }
+        // Remember one micro block for overlay toggles
+        lastMicroBlockRef.current = remembered;
+        // Build coarse mesh (solid blocks + uniform micro)
         engine.rebuildCoarseFromChunk(chunk as any);
+        // Initial camera spawn: focus center of terrain at surface height
+        try {
+          const cx = Math.floor(size / 2);
+          const cz = Math.floor(size / 2);
+          const h = defaultHeightFn(cx, cz, { baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
+          const y = Math.max(0, Math.min(size - 1, Math.floor(h))) + 0.5;
+          const tx = cx + 0.5, tz = cz + 0.5;
+          controller.setTarget(tx, y, tz);
+          controller.setYawPitch(Math.PI / 4, Math.PI / 6);
+          controller.setDistance(Math.min(64, Math.max(8, size * 1.4)));
+        } catch {}
         engine.setPlaybackActive(isPlaying);
         engine.start();
       } catch (err) {
@@ -130,35 +197,64 @@ export function Viewport({ scene }: ViewportProps) {
       cancelled = true;
       engineRef.current?.stop();
       engineRef.current = null;
+      orbitRef.current?.dispose();
+      orbitRef.current = null;
       setAssetErrors([]);
+    };
+  }, []);
+
+  // Keyboard listeners (global), ignore when typing in inputs/contentEditable
+  useEffect(() => {
+    const isTextInput = (el: Element | null) => {
+      if (!el) return false;
+      const tag = el.tagName?.toLowerCase();
+      const editable = (el as HTMLElement).isContentEditable;
+      return editable || tag === "input" || tag === "textarea" || tag === "select";
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTextInput(document.activeElement)) return;
+      if (e.code === "Space") e.preventDefault();
+      keysRef.current[e.code] = true;
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysRef.current[e.code] = false;
+    };
+    window.addEventListener("keydown", onKeyDown as any, { passive: false } as any);
+    window.addEventListener("keyup", onKeyUp as any, { passive: true } as any);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown as any);
+      window.removeEventListener("keyup", onKeyUp as any);
     };
   }, []);
 
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine || !scene) {
+    if (!engine) {
       return;
     }
     let cancelled = false;
     setError(null);
     setAssetErrors([]);
-    engine
-      .loadScene(scene)
-      .then(() => {
-        if (!cancelled) {
-          setAssetErrors([]);
+    const run = async () => {
+      try {
+        if (showScene && scene) {
+          await engine.loadScene(scene);
+        } else {
+          const empty: SceneDescriptor = { id: "empty", name: "Empty", entities: [] };
+          await engine.loadScene(empty);
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!cancelled) {
           console.error("Failed to load scene", err);
           setError(err instanceof Error ? err.message : "Scene load error");
         }
-      });
+      }
+    };
+    run();
     return () => {
       cancelled = true;
     };
-  }, [scene]);
+  }, [scene, showScene]);
 
   useEffect(() => {
     engineRef.current?.setPlaybackActive(isPlaying);
@@ -169,6 +265,7 @@ export function Viewport({ scene }: ViewportProps) {
     const canvas = canvasRef.current;
     const engine = engineRef.current;
     if (!canvas || !engine) return;
+    const ctrl = orbitRef.current;
     const handleClick = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
       const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -198,6 +295,25 @@ export function Viewport({ scene }: ViewportProps) {
         }
       }
     };
+    const handleDblClick = (e: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      const pick = engine.pickFromNdc(x, y) as any;
+      if (!pick) return;
+      const [bx, by, bz] = pick.block as [number, number, number];
+      const tx = bx + 0.5;
+      const ty = by + 0.5;
+      const tz = bz + 0.5;
+      // Focus: set orbit target and gently approach
+      engine.camera.target = new Float32Array([tx, ty, tz]) as any;
+      // Nudge distance closer but within limits
+      const controller = ctrl;
+      if (controller) {
+        controller.setTarget(tx, ty, tz);
+        controller.setDistance(Math.max(0.5, (controller as any).distance * 0.7));
+      }
+    };
     const handleMove = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
       const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -215,9 +331,11 @@ export function Viewport({ scene }: ViewportProps) {
     };
     canvas.addEventListener("click", handleClick);
     canvas.addEventListener("mousemove", handleMove);
+    canvas.addEventListener("dblclick", handleDblClick);
     return () => {
       canvas.removeEventListener("click", handleClick);
       canvas.removeEventListener("mousemove", handleMove);
+      canvas.removeEventListener("dblclick", handleDblClick);
     };
   }, [canvasRef.current, engineRef.current, microMode]);
 
@@ -239,6 +357,58 @@ export function Viewport({ scene }: ViewportProps) {
   useEffect(() => {
     engineRef.current?.setGridEnabled?.(gridOn);
   }, [gridOn]);
+
+  // Rebuild terrain when parameters change
+  useEffect(() => {
+    const engine = engineRef.current;
+    const chunk = worldRef.current;
+    if (!engine) return;
+    // Remove previous micro geometry
+    engine.setMicroOverlay(null, null);
+    for (const b of microBlocksRef.current) engine.removeMicroRenderable(b);
+    microBlocksRef.current = [];
+    // Generate and upload new terrain
+    const size = 32;
+    const newChunk = generateHeightmapChunk({ size, baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
+    worldRef.current = newChunk;
+    const accessor: BlockAccessor = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= newChunk.size || y >= newChunk.size || z >= newChunk.size)
+      ? ({ kind: "air" } as any)
+      : (newChunk.blocks[x + y * newChunk.size + z * newChunk.size * newChunk.size] as any);
+    engine.setBlockAccessor(accessor);
+    engine.setMicroResolver((handle: number) => voxResolveMicro(newChunk, handle));
+    let remembered: [number, number, number] | null = null;
+    for (let z = 0; z < newChunk.size; z++) {
+      for (let y = 0; y < newChunk.size; y++) {
+        for (let x = 0; x < newChunk.size; x++) {
+          const b = newChunk.blocks[x + y * newChunk.size + z * newChunk.size * newChunk.size] as any;
+          if (b && b.kind === "micro") {
+            const micro = voxResolveMicro(newChunk, b.handle);
+            if (micro) {
+              engine.upsertMicroFromContainer([x, y, z], micro);
+              microBlocksRef.current.push([x, y, z]);
+              if (!remembered) remembered = [x, y, z];
+            }
+          }
+        }
+      }
+    }
+    lastMicroBlockRef.current = remembered;
+    engine.rebuildCoarseFromChunk(newChunk as any);
+    // Recenter camera on terrain center if user nie przeciąga myszą
+    try {
+      const ctrl = orbitRef.current;
+      if (ctrl && !ctrl.isInteracting()) {
+        const cx = Math.floor(size / 2);
+        const cz = Math.floor(size / 2);
+        const h = defaultHeightFn(cx, cz, { baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
+        const y = Math.max(0, Math.min(size - 1, Math.floor(h))) + 0.5;
+        const tx = cx + 0.5, tz = cz + 0.5;
+        ctrl.setTarget(tx, y, tz);
+        ctrl.setYawPitch(Math.PI / 4, Math.PI / 6);
+        ctrl.setDistance(Math.min(64, Math.max(8, size * 1.4)));
+      }
+    } catch {}
+  }, [terrainBaseHeight, terrainAmplitude, terrainFrequency]);
 
   return (
     <div
@@ -262,6 +432,7 @@ export function Viewport({ scene }: ViewportProps) {
       />
       {/* Utility: color helpers */}
       <script suppressHydrationWarning>{`/* noop to keep file HTML-valid */`}</script>
+      {showDebugUi ? (
       <div
         style={{
           position: "absolute",
@@ -298,6 +469,149 @@ export function Viewport({ scene }: ViewportProps) {
               engineRef.current?.setGridEnabled?.(on);
             }}
           /> Micro grid
+        </label>
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={showScene}
+            onChange={(e) => {
+              const on = e.currentTarget.checked;
+              setShowScene(on);
+            }}
+          /> Scene meshes
+        </label>
+        <div style={{ width: 1, height: 16, background: "#444", margin: "0 4px" }} />
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+          Style
+          <span style={{ color: "#9c9c9c" }}>Toon</span>
+          <input
+            type="range"
+            min={1}
+            max={8}
+            step={1}
+            defaultValue={6}
+            onChange={(e) => {
+              const steps = parseInt(e.currentTarget.value, 10);
+              engineRef.current?.setStyleToonSteps?.(steps);
+            }}
+            title="Toon steps"
+          />
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Rim Int</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            defaultValue={0.5}
+            onChange={(e) => {
+              const intensity = parseFloat(e.currentTarget.value);
+              engineRef.current?.setStyleRim?.([0.75, 0.85, 1.0], intensity, 0.65);
+            }}
+            title="Rim intensity"
+          />
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Rim Mix</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            defaultValue={0.65}
+            onChange={(e) => {
+              const mix = parseFloat(e.currentTarget.value);
+              // Keep intensity from previous slider by reading a cached value is more complex; use 0.5 baseline
+              engineRef.current?.setStyleRim?.([0.75, 0.85, 1.0], 0.5, mix);
+            }}
+            title="Rim mix"
+          />
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Metallic</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            defaultValue={0.15}
+            onChange={(e) => {
+              const metallic = parseFloat(e.currentTarget.value);
+              const roughness =  parseFloat((document.getElementById("roughness-slider") as HTMLInputElement)?.value || "0.5");
+              engineRef.current?.setTerrainMaterialParams?.(metallic, roughness);
+            }}
+            title="Terrain metallic"
+          />
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Rough</span>
+          <input
+            id="roughness-slider"
+            type="range"
+            min={0.04}
+            max={1}
+            step={0.01}
+            defaultValue={0.5}
+            onChange={(e) => {
+              const rough = parseFloat(e.currentTarget.value);
+              // Metallic from previous slider; fallback to 0.15
+              const metallic = parseFloat((e.currentTarget.previousElementSibling?.previousElementSibling as HTMLInputElement)?.value || "0.15");
+              engineRef.current?.setTerrainMaterialParams?.(metallic, rough);
+            }}
+            title="Terrain roughness"
+          />
+        </label>
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+          Debug
+          <select
+            onChange={(e) => {
+              const v = parseInt(e.currentTarget.value, 10) as 0|1|2;
+              engineRef.current?.setDebugMode?.(v);
+            }}
+            defaultValue={0 as any}
+            title="Debug overlay"
+          >
+            <option value={0 as any}>Off</option>
+            <option value={1 as any}>AO</option>
+            <option value={2 as any}>Normals</option>
+          </select>
+          <label style={{ display: "inline-flex", gap: 6, alignItems: "center", marginLeft: 8, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              onChange={(e) => {
+                engineRef.current?.setShowChunkBounds?.(e.currentTarget.checked, 32);
+              }}
+            /> Chunk bounds
+          </label>
+        </label>
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+          Terrain
+          <span style={{ color: "#9c9c9c" }}>Base</span>
+          <input
+            type="range"
+            min={0}
+            max={31.9}
+            step={0.1}
+            value={terrainBaseHeight}
+            onChange={(e) => setTerrainBaseHeight(parseFloat(e.currentTarget.value))}
+            title="Base height"
+          />
+          <span style={{ width: 36, textAlign: "right" }}>{terrainBaseHeight.toFixed(1)}</span>
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Amp</span>
+          <input
+            type="range"
+            min={0}
+            max={16}
+            step={0.1}
+            value={terrainAmplitude}
+            onChange={(e) => setTerrainAmplitude(parseFloat(e.currentTarget.value))}
+            title="Amplitude"
+          />
+          <span style={{ width: 36, textAlign: "right" }}>{terrainAmplitude.toFixed(1)}</span>
+          <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Freq</span>
+          <input
+            type="range"
+            min={0.05}
+            max={1.0}
+            step={0.005}
+            value={terrainFrequency}
+            onChange={(e) => setTerrainFrequency(parseFloat(e.currentTarget.value))}
+            title="Frequency"
+          />
+          <span style={{ width: 48, textAlign: "right" }}>{terrainFrequency.toFixed(3)}</span>
         </label>
         <div style={{ width: 1, height: 16, background: "#444", margin: "0 4px" }} />
         <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
@@ -436,7 +750,8 @@ export function Viewport({ scene }: ViewportProps) {
           {stressRunning ? "Running…" : "Run 1k Micro Stress"}
         </button>
       </div>
-      {assetErrors.length > 0 ? (
+      ) : null}
+      {showDebugUi && assetErrors.length > 0 ? (
         <div
           style={{
             position: "absolute",
@@ -460,7 +775,7 @@ export function Viewport({ scene }: ViewportProps) {
           ))}
         </div>
       ) : null}
-      {error ? (
+      {showDebugUi && error ? (
         <div
           style={{
             position: "absolute",

@@ -6,6 +6,16 @@ struct SceneUniforms {
 @group(0) @binding(0)
 var<uniform> scene : SceneUniforms;
 
+struct StyleUniforms {
+  ambientTop : vec4<f32>,
+  ambientBottom : vec4<f32>,
+  rimColor : vec4<f32>,
+  params : vec4<f32>,
+};
+
+@group(2) @binding(0)
+var<uniform> style : StyleUniforms;
+
 struct VertexInput {
   @location(0) position : vec3<f32>,
   @location(1) normal : vec3<f32>,
@@ -83,8 +93,9 @@ fn fresnelSchlick(cosTheta : f32, F0 : vec3<f32>) -> vec3<f32> {
 fn fs_main_instanced(input : VertexOutput) -> @location(0) vec4<f32> {
   let normal = normalize(input.outNormal);
   let viewDir = normalize(scene.cameraPosition.xyz - input.worldPos);
-  let lightDir = normalize(vec3<f32>(0.5, 0.8, 0.6));
-  let halfVec = normalize(lightDir + viewDir);
+  // Dual lights to enhance micro relief
+  let light1 = normalize(vec3<f32>(0.6, 0.45, 0.3));
+  let light2 = normalize(vec3<f32>(-0.35, 0.4, -0.75));
 
   let baseColor = input.vBaseColor.xyz;
   let metallic = clamp(input.vMaterialParams.x, 0.0, 1.0);
@@ -93,23 +104,36 @@ fn fs_main_instanced(input : VertexOutput) -> @location(0) vec4<f32> {
 
   let F0 = mix(vec3<f32>(0.04), baseColor, metallic);
 
-  let NDF = distributionGGX(normal, halfVec, roughness);
-  let G = geometrySmith(normal, viewDir, lightDir, roughness);
-  let F = fresnelSchlick(max(dot(halfVec, viewDir), 0.0), F0);
+  // Specular for both lights
+  let h1 = normalize(light1 + viewDir);
+  let h2 = normalize(light2 + viewDir);
+  let NDF1 = distributionGGX(normal, h1, roughness);
+  let G1 = geometrySmith(normal, viewDir, light1, roughness);
+  let F1 = fresnelSchlick(max(dot(h1, viewDir), 0.0), F0);
+  let denom1 = max(4.0 * max(dot(normal, viewDir), 0.0) * max(dot(normal, light1), 0.0), 1e-4);
+  let spec1 = (NDF1 * G1 * F1) / denom1;
+  let NDF2 = distributionGGX(normal, h2, roughness);
+  let G2 = geometrySmith(normal, viewDir, light2, roughness);
+  let F2 = fresnelSchlick(max(dot(h2, viewDir), 0.0), F0);
+  let denom2 = max(4.0 * max(dot(normal, viewDir), 0.0) * max(dot(normal, light2), 0.0), 1e-4);
+  let spec2 = (NDF2 * G2 * F2) / denom2;
+  let specular = 0.6 * spec1 + 0.4 * spec2;
 
-  let numerator = NDF * G * F;
-  let denominator = max(4.0 * max(dot(normal, viewDir), 0.0) * max(dot(normal, lightDir), 0.0), 1e-4);
-  let specular = numerator / denominator;
-
-  let ks = F;
+  let ks = F1; // approximate
   let kd = (vec3<f32>(1.0) - ks) * (1.0 - metallic);
   let diffuse = kd * baseColor / 3.14159265359;
 
-  let nDotL = max(dot(normal, lightDir), 0.0);
+  let nDotL1 = max(dot(normal, light1), 0.0);
+  let nDotL2 = max(dot(normal, light2), 0.0);
   let radiance = vec3<f32>(1.0);
-  var color = (diffuse + specular) * radiance * nDotL;
+  var color = (diffuse + specular) * radiance * (0.6 * nDotL1 + 0.4 * nDotL2);
 
-  let ambient = vec3<f32>(0.08) * baseColor * ao;
+  // Match basic.wgsl ambient gradient and rim spec parameters for consistency
+  let ambientOffset = style.params.z;
+  let ambientHeight = max(style.params.w, 1e-3);
+  let t = clamp((input.worldPos.y + ambientOffset) / ambientHeight, 0.0, 1.0);
+  let ambientColor = mix(style.ambientBottom.xyz, style.ambientTop.xyz, t);
+  let ambient = ambientColor * 0.08 * baseColor * ao;
   color = ambient + color * ao + input.vEmissive.xyz;
 
   color = max(color, vec3<f32>(0.0));

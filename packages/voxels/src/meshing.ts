@@ -8,6 +8,8 @@ export interface Quad {
   axis: 0 | 1 | 2; // 0=x,1=y,2=z
   material: MaterialId;
   flip: boolean; // face orientation
+  // Optional per-vertex ambient occlusion factors at corners [LL, LR, UR, UL] in [0..1]
+  ao?: [number, number, number, number];
 }
 
 export interface MicroSampler {
@@ -90,6 +92,38 @@ export function greedyMeshMicro(sampler: MicroSampler, neighbors: NeighborQuery)
             material: mat as MaterialId,
             flip: side,
           };
+          // Compute simple voxel AO per-vertex based on neighboring occupancy around the empty cell
+          const corners: Array<[number, number]> = [
+            [i, j], [i + w, j], [i + w, j + h], [i, j + h]
+          ];
+          const ao: number[] = [];
+          for (let c = 0; c < 4; c++) {
+            const cu = corners[c][0];
+            const cv = corners[c][1];
+            const base: [number, number, number] = [0, 0, 0];
+            // Empty cell is on outward side of the face
+            base[axis] = side ? d : (d - 1);
+            base[u] = cu;
+            base[v] = cv;
+            const dirU = (cu === i) ? -1 : 1;
+            const dirV = (cv === j) ? -1 : 1;
+            const n1: [number, number, number] = [base[0], base[1], base[2]];
+            const n2: [number, number, number] = [base[0], base[1], base[2]];
+            const nc: [number, number, number] = [base[0], base[1], base[2]];
+            n1[u] += dirU;
+            n2[v] += dirV;
+            nc[u] += dirU; nc[v] += dirV;
+            const occ1 = isFilledWithNeighbors(n1[0], n1[1], n1[2], sampler, neighbors) ? 1 : 0;
+            const occ2 = isFilledWithNeighbors(n2[0], n2[1], n2[2], sampler, neighbors) ? 1 : 0;
+            // If both side occluders present, treat corner as fully occluded to avoid light leak
+            const occCorner = (occ1 === 1 && occ2 === 1)
+              ? 1
+              : (isFilledWithNeighbors(nc[0], nc[1], nc[2], sampler, neighbors) ? 1 : 0);
+            const occlusion = occ1 + occ2 + occCorner; // 0..3
+            const f = (3 - occlusion) / 3; // 1.0, 0.66, 0.33, 0.0
+            ao.push(Math.max(0, Math.min(1, f)));
+          }
+          quad.ao = [ao[0], ao[1], ao[2], ao[3]] as [number, number, number, number];
           quads.push(quad);
         }
       }

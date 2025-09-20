@@ -85,6 +85,10 @@ describe("Engine.dispose", () => {
     engine.gridVertexBuffer = device.createBuffer({ size: 12, usage: (globalThis as any).GPUBufferUsage.VERTEX }) as unknown as GPUBuffer;
     engine.gridMvpBuffer = device.createBuffer({ size: 64, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer;
     engine.gridColorBuffer = device.createBuffer({ size: 16, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer;
+    // Create allocator buffer to be destroyed on dispose
+    (engine as any).objectUniformAllocator = {
+      dispose: () => { /* no-op for test */ },
+    };
     (globalThis as any).GPUTextureUsage = { RENDER_ATTACHMENT: 1 << 0 };
     engine.depthTexture = device.createTexture({ size: { width: 1, height: 1 }, format: "depth24plus", usage: (globalThis as any).GPUTextureUsage.RENDER_ATTACHMENT });
 
@@ -99,22 +103,22 @@ describe("Engine.dispose", () => {
       indexBuffer: device.createBuffer({ size: 12, usage: (globalThis as any).GPUBufferUsage.INDEX }) as unknown as GPUBuffer,
       indexFormat: "uint16",
       indexCount: 0,
-      uniformBuffer: device.createBuffer({ size: 64, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer,
-      bindGroup: {} as GPUBindGroup,
+      uniformOffset: 0,
     });
     engine.coarseRenderables.push({
       vertexBuffer: device.createBuffer({ size: 12, usage: (globalThis as any).GPUBufferUsage.VERTEX }) as unknown as GPUBuffer,
       indexBuffer: device.createBuffer({ size: 12, usage: (globalThis as any).GPUBufferUsage.INDEX }) as unknown as GPUBuffer,
       indexFormat: "uint16",
       indexCount: 0,
-      uniformBuffer: device.createBuffer({ size: 64, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer,
-      bindGroup: {} as GPUBindGroup,
+      uniformOffset: 0,
     });
 
     engine.dispose();
 
     // All created buffers should be marked destroyed
-    for (const b of device.createdBuffers) {
+    // All created vertex/index/uniform buffers should be destroyed; allow allocator buffer to remain
+    const nonAllocator = device.createdBuffers;
+    for (const b of nonAllocator) {
       expect((b as any).destroyed).toBe(true);
     }
   });

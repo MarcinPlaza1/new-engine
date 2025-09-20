@@ -1,4 +1,5 @@
 import type { MeshAssetData } from "@ugc/types";
+import { mat3, mat4, vec3 } from "gl-matrix";
 
 function normalize(x: number, y: number, z: number): [number, number, number] {
   const length = Math.hypot(x, y, z) || 1;
@@ -79,11 +80,15 @@ export function createGeometryFromAsset(data: MeshAssetData): MeshGeometry {
   return buildGeometry(positions, normals, uvArray, indices);
 }
 
-export function createCubeGeometry(): MeshGeometry {
+export function createCubeGeometry(width = 1, height = 1, depth = 1): MeshGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
+
+  const hx = width * 0.5;
+  const hy = height * 0.5;
+  const hz = depth * 0.5;
 
   const faces: Array<{
     normal: [number, number, number];
@@ -91,12 +96,12 @@ export function createCubeGeometry(): MeshGeometry {
     bitangent: [number, number, number];
     offset: [number, number, number];
   }> = [
-    { normal: [0, 0, 1], tangent: [1, 0, 0], bitangent: [0, 1, 0], offset: [0, 0, 0.5] },
-    { normal: [0, 0, -1], tangent: [-1, 0, 0], bitangent: [0, 1, 0], offset: [0, 0, -0.5] },
-    { normal: [0, 1, 0], tangent: [1, 0, 0], bitangent: [0, 0, -1], offset: [0, 0.5, 0] },
-    { normal: [0, -1, 0], tangent: [1, 0, 0], bitangent: [0, 0, 1], offset: [0, -0.5, 0] },
-    { normal: [1, 0, 0], tangent: [0, 0, -1], bitangent: [0, 1, 0], offset: [0.5, 0, 0] },
-    { normal: [-1, 0, 0], tangent: [0, 0, 1], bitangent: [0, 1, 0], offset: [-0.5, 0, 0] },
+    { normal: [0, 0, 1], tangent: [width, 0, 0], bitangent: [0, height, 0], offset: [0, 0, hz] },
+    { normal: [0, 0, -1], tangent: [-width, 0, 0], bitangent: [0, height, 0], offset: [0, 0, -hz] },
+    { normal: [0, 1, 0], tangent: [width, 0, 0], bitangent: [0, 0, -depth], offset: [0, hy, 0] },
+    { normal: [0, -1, 0], tangent: [width, 0, 0], bitangent: [0, 0, depth], offset: [0, -hy, 0] },
+    { normal: [1, 0, 0], tangent: [0, 0, -depth], bitangent: [0, height, 0], offset: [hx, 0, 0] },
+    { normal: [-1, 0, 0], tangent: [0, 0, depth], bitangent: [0, height, 0], offset: [-hx, 0, 0] },
   ];
 
   for (const face of faces) {
@@ -139,12 +144,14 @@ export function createCubeGeometry(): MeshGeometry {
   return buildGeometry(positions, normals, uvs, indices);
 }
 
-export function createPlaneGeometry(): MeshGeometry {
+export function createPlaneGeometry(width = 1, depth = 1): MeshGeometry {
+  const hw = width * 0.5;
+  const hd = depth * 0.5;
   const positions = [
-    -0.5, 0, 0.5,
-    0.5, 0, 0.5,
-    0.5, 0, -0.5,
-    -0.5, 0, -0.5,
+    -hw, 0, hd,
+    hw, 0, hd,
+    hw, 0, -hd,
+    -hw, 0, -hd,
   ];
   const normals = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0];
   const uvs = [0, 0, 1, 0, 1, 1, 0, 1];
@@ -152,7 +159,7 @@ export function createPlaneGeometry(): MeshGeometry {
   return buildGeometry(positions, normals, uvs, indices);
 }
 
-export function createSphereGeometry(segments = 32, rings = 16): MeshGeometry {
+export function createSphereGeometry(segments = 32, rings = 16, radius = 0.5): MeshGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -173,7 +180,7 @@ export function createSphereGeometry(segments = 32, rings = 16): MeshGeometry {
       const ny = cosTheta;
       const nz = sinPhi * sinTheta;
 
-      positions.push(nx * 0.5, ny * 0.5, nz * 0.5);
+      positions.push(nx * radius, ny * radius, nz * radius);
       normals.push(nx, ny, nz);
       uvs.push(u, 1 - v);
     }
@@ -195,7 +202,14 @@ export function createSphereGeometry(segments = 32, rings = 16): MeshGeometry {
   return buildGeometry(positions, normals, uvs, indices);
 }
 
-export function createCylinderGeometry(segments = 32): MeshGeometry {
+export function createCylinderGeometry(
+  segments = 32,
+  radiusTop = 0.5,
+  radiusBottom = 0.5,
+  height = 1,
+  capTop = true,
+  capBottom = true
+): MeshGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -207,12 +221,23 @@ export function createCylinderGeometry(segments = 32): MeshGeometry {
     const cosTheta = Math.cos(theta);
     const sinTheta = Math.sin(theta);
 
-    positions.push(cosTheta * 0.5, 0.5, sinTheta * 0.5);
-    normals.push(cosTheta, 0, sinTheta);
+    const xTop = cosTheta * radiusTop;
+    const zTop = sinTheta * radiusTop;
+    const xBot = cosTheta * radiusBottom;
+    const zBot = sinTheta * radiusBottom;
+
+    const ny = (radiusBottom - radiusTop) / Math.max(1e-6, height);
+    const invLen = 1 / Math.hypot(1, ny);
+    const nx = cosTheta * invLen;
+    const nz = sinTheta * invLen;
+    const nny = ny * invLen;
+
+    positions.push(xTop, height * 0.5, zTop);
+    normals.push(nx, nny, nz);
     uvs.push(u, 0);
 
-    positions.push(cosTheta * 0.5, -0.5, sinTheta * 0.5);
-    normals.push(cosTheta, 0, sinTheta);
+    positions.push(xBot, -height * 0.5, zBot);
+    normals.push(nx, nny, nz);
     uvs.push(u, 1);
   }
 
@@ -226,75 +251,80 @@ export function createCylinderGeometry(segments = 32): MeshGeometry {
     indices.push(topNext, bottomCurrent, bottomNext);
   }
 
-  const sideVertexCount = positions.length / 3;
-  const topCenterIndex = sideVertexCount;
-  positions.push(0, 0.5, 0);
-  normals.push(0, 1, 0);
-  uvs.push(0.5, 0.5);
-
-  const topRingStart = positions.length / 3;
-  for (let i = 0; i < segments; i++) {
-    const theta = (i / segments) * 2 * Math.PI;
-    const cosTheta = Math.cos(theta);
-    const sinTheta = Math.sin(theta);
-    positions.push(cosTheta * 0.5, 0.5, sinTheta * 0.5);
+  if (capTop && radiusTop > 0) {
+    const topCenterIndex = positions.length / 3;
+    positions.push(0, height * 0.5, 0);
     normals.push(0, 1, 0);
-    uvs.push(0.5 + cosTheta * 0.5, 0.5 - sinTheta * 0.5);
+    uvs.push(0.5, 0.5);
+
+    const topRingStart = positions.length / 3;
+    for (let i = 0; i < segments; i++) {
+      const theta = (i / segments) * 2 * Math.PI;
+      const cosTheta = Math.cos(theta);
+      const sinTheta = Math.sin(theta);
+      positions.push(cosTheta * radiusTop, height * 0.5, sinTheta * radiusTop);
+      normals.push(0, 1, 0);
+      uvs.push(0.5 + cosTheta * 0.5, 0.5 - sinTheta * 0.5);
+    }
+
+    for (let i = 0; i < segments; i++) {
+      const current = topRingStart + i;
+      const next = topRingStart + ((i + 1) % segments);
+      indices.push(topCenterIndex, current, next);
+    }
   }
 
-  for (let i = 0; i < segments; i++) {
-    const current = topRingStart + i;
-    const next = topRingStart + ((i + 1) % segments);
-    indices.push(topCenterIndex, current, next);
-  }
-
-  const bottomCenterIndex = positions.length / 3;
-  positions.push(0, -0.5, 0);
-  normals.push(0, -1, 0);
-  uvs.push(0.5, 0.5);
-
-  const bottomRingStart = positions.length / 3;
-  for (let i = 0; i < segments; i++) {
-    const theta = (i / segments) * 2 * Math.PI;
-    const cosTheta = Math.cos(theta);
-    const sinTheta = Math.sin(theta);
-    positions.push(cosTheta * 0.5, -0.5, sinTheta * 0.5);
+  if (capBottom && radiusBottom > 0) {
+    const bottomCenterIndex = positions.length / 3;
+    positions.push(0, -height * 0.5, 0);
     normals.push(0, -1, 0);
-    uvs.push(0.5 + cosTheta * 0.5, 0.5 + sinTheta * 0.5);
-  }
+    uvs.push(0.5, 0.5);
 
-  for (let i = 0; i < segments; i++) {
-    const current = bottomRingStart + i;
-    const next = bottomRingStart + ((i + 1) % segments);
-    indices.push(bottomCenterIndex, next, current);
+    const bottomRingStart = positions.length / 3;
+    for (let i = 0; i < segments; i++) {
+      const theta = (i / segments) * 2 * Math.PI;
+      const cosTheta = Math.cos(theta);
+      const sinTheta = Math.sin(theta);
+      positions.push(cosTheta * radiusBottom, -height * 0.5, sinTheta * radiusBottom);
+      normals.push(0, -1, 0);
+      uvs.push(0.5 + cosTheta * 0.5, 0.5 + sinTheta * 0.5);
+    }
+
+    for (let i = 0; i < segments; i++) {
+      const current = bottomRingStart + i;
+      const next = bottomRingStart + ((i + 1) % segments);
+      indices.push(bottomCenterIndex, next, current);
+    }
   }
 
   return buildGeometry(positions, normals, uvs, indices);
 }
 
-export function createConeGeometry(segments = 32): MeshGeometry {
+export function createConeGeometry(
+  segments = 32,
+  radius = 0.5,
+  height = 1,
+  cap = true
+): MeshGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
-
-  const height = 1;
-  const radius = 0.5;
 
   for (let i = 0; i <= segments; i++) {
     const u = i / segments;
     const theta = u * 2 * Math.PI;
     const cosTheta = Math.cos(theta);
     const sinTheta = Math.sin(theta);
-    const [nx, ny, nz] = normalize(cosTheta, radius / height, sinTheta);
+    const [nx, ny, nz] = normalize(cosTheta, radius / Math.max(1e-6, height), sinTheta);
 
-    positions.push(cosTheta * radius, -height / 2, sinTheta * radius);
+    positions.push(cosTheta * radius, -height * 0.5, sinTheta * radius);
     normals.push(nx, ny, nz);
     uvs.push(u, 1);
   }
 
   const apexIndex = positions.length / 3;
-  positions.push(0, height / 2, 0);
+  positions.push(0, height * 0.5, 0);
   normals.push(0, 1, 0);
   uvs.push(0.5, 0);
 
@@ -304,25 +334,27 @@ export function createConeGeometry(segments = 32): MeshGeometry {
     indices.push(apexIndex, base, next);
   }
 
-  const baseCenterIndex = positions.length / 3;
-  positions.push(0, -height / 2, 0);
-  normals.push(0, -1, 0);
-  uvs.push(0.5, 0.5);
-
-  const baseRingStart = positions.length / 3;
-  for (let i = 0; i < segments; i++) {
-    const theta = (i / segments) * 2 * Math.PI;
-    const cosTheta = Math.cos(theta);
-    const sinTheta = Math.sin(theta);
-    positions.push(cosTheta * radius, -height / 2, sinTheta * radius);
+  if (cap) {
+    const baseCenterIndex = positions.length / 3;
+    positions.push(0, -height * 0.5, 0);
     normals.push(0, -1, 0);
-    uvs.push(0.5 + cosTheta * 0.5, 0.5 + sinTheta * 0.5);
-  }
+    uvs.push(0.5, 0.5);
 
-  for (let i = 0; i < segments; i++) {
-    const current = baseRingStart + i;
-    const next = baseRingStart + ((i + 1) % segments);
-    indices.push(baseCenterIndex, next, current);
+    const baseRingStart = positions.length / 3;
+    for (let i = 0; i < segments; i++) {
+      const theta = (i / segments) * 2 * Math.PI;
+      const cosTheta = Math.cos(theta);
+      const sinTheta = Math.sin(theta);
+      positions.push(cosTheta * radius, -height * 0.5, sinTheta * radius);
+      normals.push(0, -1, 0);
+      uvs.push(0.5 + cosTheta * 0.5, 0.5 + sinTheta * 0.5);
+    }
+
+    for (let i = 0; i < segments; i++) {
+      const current = baseRingStart + i;
+      const next = baseRingStart + ((i + 1) % segments);
+      indices.push(baseCenterIndex, next, current);
+    }
   }
 
   return buildGeometry(positions, normals, uvs, indices);
@@ -375,4 +407,205 @@ export function createTorusGeometry(
   }
 
   return buildGeometry(positions, normals, uvs, indices);
+}
+
+// Utility helpers and geometry operations
+
+function getVertexCount(geometry: MeshGeometry): number {
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4;
+  return geometry.vertices.length / floatsPerVertex;
+}
+
+function cloneIndices(indices: Uint16Array | Uint32Array): Uint16Array | Uint32Array {
+  return indices instanceof Uint32Array ? new Uint32Array(indices) : new Uint16Array(indices);
+}
+
+function chooseIndexArray(totalVertexCount: number, prefer32: boolean): (length: number) => Uint16Array | Uint32Array {
+  const use32 = prefer32 || totalVertexCount > 65535;
+  return (length: number) => (use32 ? new Uint32Array(length) : new Uint16Array(length));
+}
+
+export function deinterleaveGeometry(geometry: MeshGeometry): {
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array;
+  indices: Uint16Array | Uint32Array;
+} {
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4; // 8
+  const vertexCount = getVertexCount(geometry);
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const uvs = new Float32Array(vertexCount * 2);
+  const v = geometry.vertices;
+  for (let i = 0; i < vertexCount; i++) {
+    const base = i * floatsPerVertex;
+    positions[i * 3 + 0] = v[base + 0];
+    positions[i * 3 + 1] = v[base + 1];
+    positions[i * 3 + 2] = v[base + 2];
+    normals[i * 3 + 0] = v[base + 3];
+    normals[i * 3 + 1] = v[base + 4];
+    normals[i * 3 + 2] = v[base + 5];
+    uvs[i * 2 + 0] = v[base + 6];
+    uvs[i * 2 + 1] = v[base + 7];
+  }
+  return { positions, normals, uvs, indices: cloneIndices(geometry.indices) };
+}
+
+export function fromDeinterleaved(
+  positions: ArrayLike<number>,
+  normals: ArrayLike<number>,
+  uvs: ArrayLike<number>,
+  indices: Uint16Array | Uint32Array
+): MeshGeometry {
+  const vertexCount = positions.length / 3;
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4;
+  const vertices = new Float32Array(vertexCount * floatsPerVertex);
+  for (let i = 0; i < vertexCount; i++) {
+    const base = i * floatsPerVertex;
+    vertices[base + 0] = positions[i * 3 + 0];
+    vertices[base + 1] = positions[i * 3 + 1];
+    vertices[base + 2] = positions[i * 3 + 2];
+    vertices[base + 3] = normals[i * 3 + 0] ?? 0;
+    vertices[base + 4] = normals[i * 3 + 1] ?? 0;
+    vertices[base + 5] = normals[i * 3 + 2] ?? 1;
+    vertices[base + 6] = uvs[i * 2 + 0] ?? 0;
+    vertices[base + 7] = uvs[i * 2 + 1] ?? 0;
+  }
+  return {
+    vertices,
+    indices: indices instanceof Uint32Array ? new Uint32Array(indices) : new Uint16Array(indices),
+    stride: VERTEX_BYTE_STRIDE,
+    indexFormat: indices instanceof Uint32Array ? "uint32" : "uint16",
+  };
+}
+
+export function transformGeometry(geometry: MeshGeometry, matrix: mat4, normalMatrix?: mat3): MeshGeometry {
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4;
+  const v = geometry.vertices;
+  const vertexCount = getVertexCount(geometry);
+  const out = new Float32Array(v.length);
+  const m = matrix;
+  const n = normalMatrix ?? (() => { const mm = mat3.create(); mat3.normalFromMat4(mm, m); return mm; })();
+  for (let i = 0; i < vertexCount; i++) {
+    const base = i * floatsPerVertex;
+    const x = v[base + 0], y = v[base + 1], z = v[base + 2];
+    const nx = v[base + 3], ny = v[base + 4], nz = v[base + 5];
+    const tx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const ty = m[1] * x + m[5] * y + m[9] * z + m[13];
+    const tz = m[2] * x + m[6] * y + m[10] * z + m[14];
+    out[base + 0] = tx;
+    out[base + 1] = ty;
+    out[base + 2] = tz;
+    const nnx = n[0] * nx + n[3] * ny + n[6] * nz;
+    const nny = n[1] * nx + n[4] * ny + n[7] * nz;
+    const nnz = n[2] * nx + n[5] * ny + n[8] * nz;
+    const invLen = 1 / (Math.hypot(nnx, nny, nnz) || 1);
+    out[base + 3] = nnx * invLen;
+    out[base + 4] = nny * invLen;
+    out[base + 5] = nnz * invLen;
+    out[base + 6] = v[base + 6];
+    out[base + 7] = v[base + 7];
+  }
+  return { vertices: out, indices: cloneIndices(geometry.indices), stride: VERTEX_BYTE_STRIDE, indexFormat: geometry.indexFormat };
+}
+
+export function translateGeometry(geometry: MeshGeometry, dx: number, dy: number, dz: number): MeshGeometry {
+  const m = mat4.create();
+  mat4.translate(m, m, vec3.fromValues(dx, dy, dz));
+  return transformGeometry(geometry, m);
+}
+
+export function scaleGeometry(geometry: MeshGeometry, sx: number, sy: number, sz: number): MeshGeometry {
+  const m = mat4.create();
+  mat4.scale(m, m, vec3.fromValues(sx, sy, sz));
+  return transformGeometry(geometry, m);
+}
+
+export function mergeGeometries(geometries: MeshGeometry[]): MeshGeometry {
+  if (geometries.length === 0) {
+    return { vertices: new Float32Array(0), indices: new Uint16Array(0), stride: VERTEX_BYTE_STRIDE, indexFormat: "uint16" };
+  }
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4;
+  const vertexCounts = geometries.map(getVertexCount);
+  const totalVertexCount = vertexCounts.reduce((a, b) => a + b, 0);
+  const totalFloats = totalVertexCount * floatsPerVertex;
+  const vertices = new Float32Array(totalFloats);
+
+  let prefer32 = false;
+  let totalIndexCount = 0;
+  for (const g of geometries) {
+    totalIndexCount += g.indices.length;
+    if (g.indices instanceof Uint32Array) prefer32 = true;
+  }
+  const makeIdx = chooseIndexArray(totalVertexCount, prefer32);
+  const indices = makeIdx(totalIndexCount);
+
+  let vOffsetFloats = 0;
+  let indexOffset = 0;
+  let baseVertex = 0;
+  for (let gi = 0; gi < geometries.length; gi++) {
+    const g = geometries[gi];
+    vertices.set(g.vertices, vOffsetFloats);
+    const idx = g.indices;
+    for (let i = 0; i < idx.length; i++) {
+      indices[indexOffset + i] = (idx[i] as number) + baseVertex;
+    }
+    vOffsetFloats += g.vertices.length;
+    indexOffset += idx.length;
+    baseVertex += getVertexCount(g);
+  }
+
+  return {
+    vertices,
+    indices,
+    stride: VERTEX_BYTE_STRIDE,
+    indexFormat: indices instanceof Uint32Array ? "uint32" : "uint16",
+  };
+}
+
+export function recomputeVertexNormals(geometry: MeshGeometry): MeshGeometry {
+  const floatsPerVertex = VERTEX_BYTE_STRIDE / 4;
+  const vertexCount = getVertexCount(geometry);
+  const v = geometry.vertices;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const uvs = new Float32Array(vertexCount * 2);
+  for (let i = 0; i < vertexCount; i++) {
+    const base = i * floatsPerVertex;
+    positions[i * 3 + 0] = v[base + 0];
+    positions[i * 3 + 1] = v[base + 1];
+    positions[i * 3 + 2] = v[base + 2];
+    uvs[i * 2 + 0] = v[base + 6];
+    uvs[i * 2 + 1] = v[base + 7];
+  }
+
+  const idx = geometry.indices;
+  for (let i = 0; i < idx.length; i += 3) {
+    const ia = idx[i] as number;
+    const ib = idx[i + 1] as number;
+    const ic = idx[i + 2] as number;
+    const ax = positions[ia * 3 + 0], ay = positions[ia * 3 + 1], az = positions[ia * 3 + 2];
+    const bx = positions[ib * 3 + 0], by = positions[ib * 3 + 1], bz = positions[ib * 3 + 2];
+    const cx = positions[ic * 3 + 0], cy = positions[ic * 3 + 1], cz = positions[ic * 3 + 2];
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const nx = aby * acz - abz * acy;
+    const ny = abz * acx - abx * acz;
+    const nz = abx * acy - aby * acx;
+    normals[ia * 3 + 0] += nx; normals[ia * 3 + 1] += ny; normals[ia * 3 + 2] += nz;
+    normals[ib * 3 + 0] += nx; normals[ib * 3 + 1] += ny; normals[ib * 3 + 2] += nz;
+    normals[ic * 3 + 0] += nx; normals[ic * 3 + 1] += ny; normals[ic * 3 + 2] += nz;
+  }
+
+  for (let i = 0; i < vertexCount; i++) {
+    const nx = normals[i * 3 + 0];
+    const ny = normals[i * 3 + 1];
+    const nz = normals[i * 3 + 2];
+    const invLen = 1 / (Math.hypot(nx, ny, nz) || 1);
+    normals[i * 3 + 0] = nx * invLen;
+    normals[i * 3 + 1] = ny * invLen;
+    normals[i * 3 + 2] = nz * invLen;
+  }
+
+  return fromDeinterleaved(positions, normals, uvs, cloneIndices(geometry.indices));
 }

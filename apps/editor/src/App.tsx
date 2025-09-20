@@ -14,6 +14,8 @@ export function App() {
   const activeSceneId = useEditorStore((state) => state.activeSceneId);
   const togglePlay = useEditorStore((state) => state.togglePlay);
   const isPlaying = useEditorStore((state) => state.isPlaying);
+  const showDebugUi = useEditorStore((state) => state.showDebugUi);
+  const toggleDebugUi = useEditorStore((state) => state.toggleDebugUi);
 
   const activeScene = useMemo<SceneDescriptor | null>(
     () => scenes.find((scene) => scene.id === activeSceneId) ?? null,
@@ -156,6 +158,11 @@ export function App() {
         <ToolbarGroup title="Playback">
           <Button variant="ghost" onClick={togglePlay}>
             {isPlaying ? "Stop" : "Play"}
+          </Button>
+        </ToolbarGroup>
+        <ToolbarGroup title="View">
+          <Button variant="ghost" onClick={toggleDebugUi}>
+            {showDebugUi ? "Hide Debug" : "Show Debug"}
           </Button>
         </ToolbarGroup>
       </Toolbar>

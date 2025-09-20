@@ -75,6 +75,11 @@ describe("Engine.upsertMicroFromContainer GPU buffer management", () => {
     const engine: any = new Engine();
     engine.device = device;
     engine.pipeline = { getBindGroupLayout: () => ({}) } as GPURenderPipeline;
+    engine.objectUniformAllocator = {
+      getBuffer: () => device.createBuffer({ size: 256, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer,
+      allocateSlot: () => 0,
+      getOffsetBytes: () => 0,
+    };
 
     const mc = { getMaterialAt: (i: number) => (i === 0 ? 1 : null) };
 
@@ -91,7 +96,8 @@ describe("Engine.upsertMicroFromContainer GPU buffer management", () => {
 
     expect(firstVertexBuffers.length).toBe(1);
     expect(firstIndexBuffers.length).toBe(1);
-    expect(firstUniformBuffers.length).toBe(1);
+    // With ring allocator there might not be a new UNIFORM buffer per upsert; accept >= 1
+    expect(firstUniformBuffers.length).toBeGreaterThan(0);
 
     const firstVB = firstVertexBuffers[0];
     const firstIB = firstIndexBuffers[0];
@@ -105,7 +111,7 @@ describe("Engine.upsertMicroFromContainer GPU buffer management", () => {
 
     expect(firstVB.destroyed).toBe(true);
     expect(firstIB.destroyed).toBe(true);
-    expect(firstUB.destroyed).toBe(true);
+    // Allocator-managed UBO is shared; do not expect per-object UB destroy
   });
 });
 

@@ -19,6 +19,7 @@ export interface EditorState {
   activeSceneId: string | null;
   selectedEntityId: string | null;
   isPlaying: boolean;
+  showDebugUi: boolean;
   setActiveScene: (sceneId: string) => void;
   selectEntity: (entityId: string | null) => void;
   updateEntityTransform: (entityId: string, transform: Partial<TransformData>) => void;
@@ -34,6 +35,8 @@ export interface EditorState {
   updateEntityScript: (entityId: string, script: string) => void;
   setScenes: (scenes: SceneState[]) => void;
   togglePlay: () => void;
+  toggleDebugUi: () => void;
+  setDebugUiVisible: (visible: boolean) => void;
 }
 
 function createDefaultMaterial(entity: SceneEntityDescriptor): MaterialDescriptor {
@@ -129,25 +132,6 @@ const starterScene: SceneState = {
         emissiveColor: [0.08, 0.06, 0.01],
       },
     },
-    {
-      id: "entity-ground",
-      name: "Ground",
-      primitive: "plane" satisfies PrimitiveType,
-      transform: {
-        position: [0, -0.5, 0],
-        rotation: [0, 0, 0],
-        scale: [10, 0.1, 10],
-      },
-      script: "",
-      material: {
-        baseColor: [0.08, 0.09, 0.1],
-        baseColorAlpha: 1,
-        metallic: 0,
-        roughness: 0.95,
-        ambientOcclusion: 1,
-        emissiveColor: [0, 0, 0],
-      },
-    },
   ],
 };
 
@@ -157,6 +141,7 @@ export const useEditorStore = createWithEqualityFn<EditorState>()(
     activeSceneId: starterScene.id,
     selectedEntityId: starterScene.entities[0].id,
     isPlaying: false,
+    showDebugUi: false,
     setActiveScene: (sceneId) =>
       set((state) => {
         if (state.scenes.some((scene) => scene.id === sceneId)) {
@@ -259,6 +244,14 @@ export const useEditorStore = createWithEqualityFn<EditorState>()(
     togglePlay: () =>
       set((state) => {
         state.isPlaying = !state.isPlaying;
+      }),
+    toggleDebugUi: () =>
+      set((state) => {
+        state.showDebugUi = !state.showDebugUi;
+      }),
+    setDebugUiVisible: (visible) =>
+      set((state) => {
+        state.showDebugUi = !!visible;
       }),
   }))
 );

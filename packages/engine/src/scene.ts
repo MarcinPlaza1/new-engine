@@ -22,6 +22,8 @@ import {
 } from "./geometry";
 import { PerspectiveCamera } from "./camera";
 
+type Plane = [number, number, number, number];
+
 interface RenderEntity {
   descriptor: SceneEntityDescriptor;
   vertexBuffer: GPUBuffer;
@@ -37,6 +39,12 @@ interface RenderEntity {
   // Instancing support
   instanceBuffer?: GPUBuffer;
   instanceCount?: number;
+  instanceBufferCapacityBytes?: number;
+  // Keep last provided instance transforms for bounds recomputation on geometry rebuild
+  instanceTransforms?: TransformData[];
+  // Aggregate world-space bounds for instanced draws
+  instanceWorldAabb?: { min: [number, number, number]; max: [number, number, number] };
+  instanceWorldSphere?: { center: [number, number, number]; radius: number };
 }
 
 interface ScriptHostEntity {
@@ -55,7 +63,7 @@ interface MaterialUniformData {
   emissiveColor: [number, number, number];
 }
 
-const UNIFORM_FLOAT_COUNT = 64;
+const UNIFORM_FLOAT_COUNT = 44;
 const UNIFORM_BUFFER_SIZE = UNIFORM_FLOAT_COUNT * 4;
 
 function composeModelMatrix(transform: TransformData): mat4 {
@@ -157,7 +165,10 @@ function resolveAssetUrl(assetBaseUrl: string | undefined, uri: string): string 
   }
   const trimmedBase = assetBaseUrl.replace(/\/+$/g, "");
   const trimmedUri = uri.replace(/^\/+/, "");
-  return `${trimmedBase}/${trimmedUri}`;
+  // Avoid duplicating '?'
+  const hasQuery = trimmedUri.includes("?");
+  // Simple join; query string remains intact
+  return `${trimmedBase}/${trimmedUri}${hasQuery ? "" : ""}`;
 }
 
 function geometryCacheKey(ref: MeshReference, resolvedUrl: string): string {
@@ -173,27 +184,27 @@ function normalMatrixToMat4(matrix3: mat3): Float32Array {
   ]);
 }
 
-function extractFrustumPlanes(vp: mat4): Array<[number, number, number, number]> {
+function extractFrustumPlanes(vp: mat4): Plane[] {
   // Planes in form ax + by + cz + d >= 0 inside
-  const planes: Array<[number, number, number, number]> = [];
+  const planes: Plane[] = [];
   const m = vp as unknown as number[];
   // Left: m3 + m0
-  planes.push([m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]] as any);
+  planes.push([m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]]);
   // Right: m3 - m0
-  planes.push([m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]] as any);
+  planes.push([m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]]);
   // Bottom: m3 + m[1]
-  planes.push([m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]] as any);
+  planes.push([m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]]);
   // Top: m3 - m[1]
-  planes.push([m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]] as any);
+  planes.push([m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]]);
   // Near: m3 + m[2]
-  planes.push([m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]] as any);
+  planes.push([m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]]);
   // Far: m3 - m[2]
-  planes.push([m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]] as any);
+  planes.push([m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]]);
   // Normalize planes
   for (let i = 0; i < planes.length; i++) {
     const p = planes[i];
     const invLen = 1 / (Math.hypot(p[0], p[1], p[2]) || 1);
-    planes[i] = [p[0] * invLen, p[1] * invLen, p[2] * invLen, p[3] * invLen] as any;
+    planes[i] = [p[0] * invLen, p[1] * invLen, p[2] * invLen, p[3] * invLen];
   }
   return planes;
 }
@@ -218,7 +229,7 @@ function transformAabb(model: mat4, min: [number, number, number], max: [number,
   return [outMin, outMax];
 }
 
-function aabbIntersectsFrustum(min: [number, number, number], max: [number, number, number], planes: Array<[number, number, number, number]>): boolean {
+function aabbIntersectsFrustum(min: [number, number, number], max: [number, number, number], planes: Plane[]): boolean {
   // For each plane, if the positive vertex is outside (< 0), the box is outside
   for (const p of planes) {
     const nx = p[0] >= 0 ? max[0] : min[0];
@@ -268,7 +279,7 @@ function transformSphere(model: mat4, center: [number, number, number], radius: 
   return [[x, y, z], radius * s];
 }
 
-function sphereIntersectsFrustum(center: [number, number, number], radius: number, planes: Array<[number, number, number, number]>): boolean {
+function sphereIntersectsFrustum(center: [number, number, number], radius: number, planes: Plane[]): boolean {
   for (const p of planes) {
     const dist = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
     if (dist < -radius) return false;
@@ -278,8 +289,6 @@ function sphereIntersectsFrustum(center: [number, number, number], radius: numbe
 
 function writeUniformData(
   entity: RenderEntity,
-  viewProjection: mat4,
-  cameraPosition: ArrayLike<number>,
   queue: GPUQueue
 ) {
   const modelMatrix = composeModelMatrix(entity.descriptor.transform);
@@ -289,13 +298,11 @@ function writeUniformData(
   const material = resolveMaterial(entity.descriptor);
 
   const uniformData = new Float32Array(UNIFORM_FLOAT_COUNT);
-  uniformData.set(modelMatrix, 0);
-  uniformData.set(viewProjection, 16);
-  uniformData.set(normalMatrix4, 32);
-  uniformData.set([cameraPosition[0], cameraPosition[1], cameraPosition[2], 1], 48);
-  uniformData.set(material.baseColor, 52);
-  uniformData.set([material.metallic, material.roughness, material.ambientOcclusion, 0], 56);
-  uniformData.set([material.emissiveColor[0], material.emissiveColor[1], material.emissiveColor[2], 0], 60);
+  uniformData.set(modelMatrix, 0);                // 0..15
+  uniformData.set(normalMatrix4, 16);             // 16..31
+  uniformData.set(material.baseColor, 32);        // 32..35
+  uniformData.set([material.metallic, material.roughness, material.ambientOcclusion, 0], 36); // 36..39
+  uniformData.set([material.emissiveColor[0], material.emissiveColor[1], material.emissiveColor[2], 0], 40); // 40..43
 
   queue.writeBuffer(entity.uniformBuffer, 0, uniformData.buffer, 0, uniformData.byteLength);
 }
@@ -311,6 +318,10 @@ export class Scene {
   private frustumPlanes: Array<[number, number, number, number]> = [];
   private cullVisible = 0;
   private cullCulled = 0;
+  private sceneId?: string;
+  private sceneName?: string;
+  private assetBaseUrl?: string;
+  private frustumCullingEnabled = true;
 
   constructor(context: EngineContext, camera: PerspectiveCamera, hooks?: EngineHooks) {
     this.context = context;
@@ -329,6 +340,9 @@ export class Scene {
 
   async load(descriptor: SceneDescriptor) {
     this.dispose();
+    this.sceneId = descriptor.id;
+    this.sceneName = descriptor.name;
+    this.assetBaseUrl = descriptor.assetBaseUrl;
     const assetBaseUrl = descriptor.assetBaseUrl;
     await Promise.all(descriptor.entities.map((entity) => this.addEntity(entity, assetBaseUrl)));
   }
@@ -379,19 +393,35 @@ export class Scene {
         entity.compiledScript?.(deltaTime, host);
       }
 
-      // Frustum culling: first bounding sphere (quick reject), then optional AABB refine
-      const modelMatrix = composeModelMatrix(entity.descriptor.transform);
-      const [worldCenter, worldRadius] = transformSphere(modelMatrix, entity.objectSphere.center, entity.objectSphere.radius);
-      const sphereOk = sphereIntersectsFrustum(worldCenter, worldRadius, this.frustumPlanes);
-      if (sphereOk) {
-        const [worldMin, worldMax] = transformAabb(modelMatrix, entity.objectAabb.min, entity.objectAabb.max);
-        entity.visible = aabbIntersectsFrustum(worldMin, worldMax, this.frustumPlanes);
+      // Frustum culling: can be toggled on/off
+      if (this.frustumCullingEnabled) {
+        const isInstanced = !!(entity.instanceBuffer && (entity.instanceCount ?? 0) > 0);
+        if (isInstanced && entity.instanceWorldSphere && entity.instanceWorldAabb) {
+          // For instanced draws, use precomputed WORLD-space aggregate bounds
+          const sphereOk = sphereIntersectsFrustum(entity.instanceWorldSphere.center, entity.instanceWorldSphere.radius, this.frustumPlanes);
+          if (sphereOk) {
+            entity.visible = aabbIntersectsFrustum(entity.instanceWorldAabb.min, entity.instanceWorldAabb.max, this.frustumPlanes);
+          } else {
+            entity.visible = false;
+          }
+        } else {
+          // Non-instanced: transform model-space bounds into world-space using entity transform
+          const modelMatrix = composeModelMatrix(entity.descriptor.transform);
+          const [worldCenter, worldRadius] = transformSphere(modelMatrix, entity.objectSphere.center, entity.objectSphere.radius);
+          const sphereOk = sphereIntersectsFrustum(worldCenter, worldRadius, this.frustumPlanes);
+          if (sphereOk) {
+            const [worldMin, worldMax] = transformAabb(modelMatrix, entity.objectAabb.min, entity.objectAabb.max);
+            entity.visible = aabbIntersectsFrustum(worldMin, worldMax, this.frustumPlanes);
+          } else {
+            entity.visible = false;
+          }
+        }
       } else {
-        entity.visible = false;
+        entity.visible = true;
       }
       if (entity.visible) {
         this.cullVisible += 1;
-        writeUniformData(entity, viewProjection, cameraPosition, queue);
+        writeUniformData(entity, queue);
       } else {
         this.cullCulled += 1;
       }
@@ -399,7 +429,7 @@ export class Scene {
   }
 
   getRenderables(): Iterable<RenderEntity> {
-    return Array.from(this.entities.values()).filter((e) => e.visible !== false);
+    return Array.from(this.entities.values()).filter((e) => e.visible);
   }
 
   getCullingStats(): { visible: number; culled: number } {
@@ -423,11 +453,17 @@ export class Scene {
         entity.instanceBuffer = undefined;
       }
       entity.instanceCount = 0;
+      entity.instanceBufferCapacityBytes = undefined;
+      // Clear instanced world-space aggregate bounds; retain model-space object bounds
+      entity.instanceWorldAabb = undefined;
+      entity.instanceWorldSphere = undefined;
+      entity.instanceTransforms = undefined;
       return;
     }
 
-    // Build interleaved per-instance data (14 vec4 = 56 floats per instance)
-    const floatsPerInstance = 56;
+    // Build interleaved per-instance data (11 vec4 = 44 floats per instance)
+    // Layout matches instanced.wgsl VertexInput locations 3..13
+    const floatsPerInstance = 44;
     const data = new Float32Array(instanceCount * floatsPerInstance);
     // Aggregate world-space bounding box across instance spheres
     let aggMin: [number, number, number] = [Infinity, Infinity, Infinity];
@@ -469,16 +505,18 @@ export class Scene {
 
     // (Re)allocate instance buffer if needed
     const requiredBytes = data.byteLength;
-    if (!entity.instanceBuffer || (entity.instanceBuffer as any).size !== requiredBytes) {
+    if (!entity.instanceBuffer || (entity.instanceBufferCapacityBytes ?? 0) !== requiredBytes) {
       if (entity.instanceBuffer) entity.instanceBuffer.destroy();
       entity.instanceBuffer = this.context.device.createBuffer({ size: requiredBytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      entity.instanceBufferCapacityBytes = requiredBytes;
     }
     this.context.device.queue.writeBuffer(entity.instanceBuffer!, 0, data);
     entity.instanceCount = instanceCount;
+    entity.instanceTransforms = instances.map((i) => cloneTransform(i.transform));
 
-    // Update entity bounds for culling
-    entity.objectAabb = { min: aggMin, max: aggMax };
-    entity.objectSphere = computeSphereFromAabb(entity.objectAabb);
+    // Store aggregate bounds for instanced draws in WORLD space
+    entity.instanceWorldAabb = { min: aggMin, max: aggMax };
+    entity.instanceWorldSphere = computeSphereFromAabb(entity.instanceWorldAabb);
   }
 
   private async addEntity(descriptor: SceneEntityDescriptor, assetBaseUrl?: string) {
@@ -580,6 +618,130 @@ export class Scene {
     const data = (await response.json()) as MeshAssetData;
     return createGeometryFromAsset(data);
   }
+
+  // Public API: scene controls
+  setFrustumCullingEnabled(enabled: boolean) {
+    this.frustumCullingEnabled = !!enabled;
+  }
+
+  isFrustumCullingEnabled(): boolean {
+    return this.frustumCullingEnabled;
+  }
+
+  // Public API: dynamic entity management
+  async addEntityDynamic(descriptor: SceneEntityDescriptor): Promise<void> {
+    await this.addEntity(descriptor, this.assetBaseUrl);
+  }
+
+  removeEntity(entityId: string): void {
+    const entity = this.entities.get(entityId);
+    if (!entity) return;
+    entity.vertexBuffer.destroy();
+    entity.indexBuffer.destroy();
+    entity.uniformBuffer.destroy();
+    if (entity.instanceBuffer) entity.instanceBuffer.destroy();
+    this.entities.delete(entityId);
+  }
+
+  getEntityById(entityId: string): RenderEntity | undefined {
+    return this.entities.get(entityId);
+  }
+
+  async updateEntity(entityId: string, options: UpdateEntityOptions): Promise<void> {
+    const entity = this.entities.get(entityId);
+    if (!entity) return;
+
+    const d = entity.descriptor;
+    if (options.transform) {
+      if (options.transform.position) d.transform.position = [...options.transform.position] as any;
+      if (options.transform.rotation) d.transform.rotation = [...options.transform.rotation] as any;
+      if (options.transform.scale) d.transform.scale = [...options.transform.scale] as any;
+    }
+    if (options.color) {
+      d.color = [...options.color];
+    }
+    if (options.material !== undefined) {
+      d.material = options.material == null ? undefined : { ...options.material };
+    }
+    let needRebuild = false;
+    if (options.primitive !== undefined) {
+      d.primitive = options.primitive;
+      if (options.primitive) d.mesh = undefined;
+      needRebuild = true;
+    }
+    if (options.mesh !== undefined) {
+      d.mesh = options.mesh == null ? undefined : { ...options.mesh };
+      needRebuild = true;
+    }
+    if (options.script !== undefined) {
+      d.script = options.script;
+      entity.compiledScript = compileScript(d.script);
+    }
+
+    if (needRebuild) {
+      const geometry = await this.resolveGeometry(d, this.assetBaseUrl);
+      const newVB = this.context.device.createBuffer({ size: geometry.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+      new Float32Array(newVB.getMappedRange()).set(geometry.vertices);
+      newVB.unmap();
+      const typedIdx = geometry.indices;
+      const newIB = this.context.device.createBuffer({ size: typedIdx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+      if (typedIdx instanceof Uint32Array) new Uint32Array(newIB.getMappedRange()).set(typedIdx); else new Uint16Array(newIB.getMappedRange()).set(typedIdx as Uint16Array);
+      newIB.unmap();
+      entity.vertexBuffer.destroy();
+      entity.indexBuffer.destroy();
+      entity.vertexBuffer = newVB;
+      entity.indexBuffer = newIB;
+      entity.indexFormat = geometry.indexFormat;
+      entity.indexCount = geometry.indices.length;
+      const objectAabb = computeAabbFromInterleavedVertices(geometry.vertices);
+      entity.objectAabb = objectAabb;
+      entity.objectSphere = computeSphereFromAabb(objectAabb);
+      // If there are instanced transforms, recompute aggregate WORLD bounds using updated object sphere
+      if (entity.instanceBuffer && entity.instanceCount && entity.instanceTransforms && entity.instanceTransforms.length > 0) {
+        let aggMin: [number, number, number] = [Infinity, Infinity, Infinity];
+        let aggMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < entity.instanceTransforms.length; i++) {
+          const model = composeModelMatrix(entity.instanceTransforms[i]);
+          const [wc, wr] = transformSphere(model, entity.objectSphere.center, entity.objectSphere.radius);
+          const min: [number, number, number] = [wc[0] - wr, wc[1] - wr, wc[2] - wr];
+          const max: [number, number, number] = [wc[0] + wr, wc[1] + wr, wc[2] + wr];
+          if (min[0] < aggMin[0]) aggMin[0] = min[0]; if (min[1] < aggMin[1]) aggMin[1] = min[1]; if (min[2] < aggMin[2]) aggMin[2] = min[2];
+          if (max[0] > aggMax[0]) aggMax[0] = max[0]; if (max[1] > aggMax[1]) aggMax[1] = max[1]; if (max[2] > aggMax[2]) aggMax[2] = max[2];
+        }
+        entity.instanceWorldAabb = { min: aggMin, max: aggMax };
+        entity.instanceWorldSphere = computeSphereFromAabb(entity.instanceWorldAabb);
+      } else {
+        // Non-instanced path already handled by updated object bounds
+      }
+    }
+  }
+
+  serialize(): SerializedScene {
+    const entities: SceneEntityDescriptor[] = Array.from(this.entities.values()).map((e) => cloneDescriptor(e.descriptor));
+    return { id: this.sceneId, name: this.sceneName, assetBaseUrl: this.assetBaseUrl, entities };
+  }
+
+  getWorldBounds(): WorldBounds | null {
+    let min: [number, number, number] = [Infinity, Infinity, Infinity];
+    let max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+    let any = false;
+    for (const e of this.entities.values()) {
+      const model = composeModelMatrix(e.descriptor.transform);
+      const [wmin, wmax] = transformAabb(model, e.objectAabb.min, e.objectAabb.max);
+      any = true;
+      if (wmin[0] < min[0]) min[0] = wmin[0]; if (wmin[1] < min[1]) min[1] = wmin[1]; if (wmin[2] < min[2]) min[2] = wmin[2];
+      if (wmax[0] > max[0]) max[0] = wmax[0]; if (wmax[1] > max[1]) max[1] = wmax[1]; if (wmax[2] > max[2]) max[2] = wmax[2];
+    }
+    return any ? { min, max } : null;
+  }
+
+  getEntityWorldBounds(entityId: string): WorldBounds | null {
+    const e = this.entities.get(entityId);
+    if (!e) return null;
+    const model = composeModelMatrix(e.descriptor.transform);
+    const [wmin, wmax] = transformAabb(model, e.objectAabb.min, e.objectAabb.max);
+    return { min: wmin, max: wmax };
+  }
 }
 
 function compileScript(source: string | undefined): ((deltaTime: number, host: ScriptHostEntity) => void) | undefined {
@@ -608,3 +770,22 @@ function compileScript(source: string | undefined): ((deltaTime: number, host: S
 }
 
 export type { RenderEntity };
+
+// New public APIs for dynamic scene management and utilities
+export interface WorldBounds { min: [number, number, number]; max: [number, number, number] }
+
+export interface UpdateEntityOptions {
+  transform?: Partial<TransformData> & { position?: TransformData["position"]; rotation?: TransformData["rotation"]; scale?: TransformData["scale"]; };
+  color?: [number, number, number];
+  material?: MaterialDescriptor | null;
+  primitive?: PrimitiveType;
+  mesh?: MeshReference | null;
+  script?: string | undefined;
+}
+
+export interface SerializedScene {
+  id?: string;
+  name?: string;
+  assetBaseUrl?: string;
+  entities: SceneEntityDescriptor[];
+}

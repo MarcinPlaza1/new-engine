@@ -43,6 +43,11 @@ describe("Engine micro meshing worker feature flag + message flow", () => {
     const engine: any = new Engine();
     engine.device = device;
     engine.pipeline = { getBindGroupLayout: () => ({}) } as unknown as GPURenderPipeline;
+    engine.objectUniformAllocator = {
+      getBuffer: () => device.createBuffer({ size: 256, usage: (globalThis as any).GPUBufferUsage.UNIFORM }) as unknown as GPUBuffer,
+      allocateSlot: () => 0,
+      getOffsetBytes: () => 0,
+    };
 
     // Inject a fake worker-like object
     const listeners: Array<(e: MessageEvent) => void> = [];
