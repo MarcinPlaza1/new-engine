@@ -1,27 +1,28 @@
 import type { EngineHooks, EngineMetrics, SceneDescriptor, SceneEntityDescriptor, Vec3 } from "@ugc/types";
 import { MICRO_RES } from "@ugc/types";
 import { mat3, mat4 } from "gl-matrix";
-import { ddaCoarse, ddaMicro, greedyMeshMicro, greedyMeshCoarse, microIndex, type Ray, type BlockAccessor, type Block } from "@ugc/voxels";
+import { greedyMeshMicro, greedyMeshCoarse, microIndex, type BlockAccessor, type Block } from "@ugc/voxels";
 import { PerspectiveCamera } from "./camera";
 import { Scene, type RenderEntity } from "./scene";
-import shaderSource from "./shaders/basic.wgsl?raw";
+import shaderSource from "./shaders/pbr.wgsl?raw";
 import type { EngineContext } from "./context";
 import { configureCanvasContext } from "./core/gpu-context";
-import { recreateDepthTexture } from "./core/depth-texture";
 import { createBasicPipeline } from "./pipelines/basic-pipeline";
-import { createOverlayPipeline, createGridPipeline } from "./pipelines/overlay-pipeline";
 import { createInstancedPipeline } from "./pipelines/instanced-pipeline";
-import { loadInstancedShaderSource, loadOverlayShaderSource } from "./pipelines/shaders";
+import { loadInstancedShaderSource, loadOverlayShaderSource, loadGridShaderSource } from "./pipelines/shaders";
 import { defaultStyleConfig, writeStyleBuffer as writeStyleConfigBuffer } from "./scene/style-config";
 import { writeSceneUniforms, computeVpMatrix } from "./scene/scene-uniforms";
-import { TerrainRenderer } from "./renderers/terrain-renderer";
+import { TerrainRenderer } from "./rendering/passes/terrain-renderer";
 import { MicroWorkerManager, type MicroNeighborPlanes } from "./meshing/worker-manager";
 import { sampleNeighborFilled as sampleFilledExt, sampleNeighborMaterial as sampleMaterialExt } from "./blocks/neighbor-sampling";
 import { ObjectUniformAllocator } from "./core/object-uniform-allocator";
 import { Physics, type RigidBodyOptions, type PhysicsColliderOptions } from "./physics";
-import { computeFollowCamera, type FollowParams } from "./follow";
+import { computeFollowCamera, computeFollowCameraCollide, type FollowParams } from "./follow";
 import { createCubeGeometry, createPlaneGeometry, createSphereGeometry, createCylinderGeometry, createConeGeometry, createTorusGeometry, createGeometryFromAsset, transformGeometry, type MeshGeometry } from "./geometry";
 import { attachKoraBranding } from "./branding";
+import { pickFromNdc as pickFromNdcInternal } from "./picking/picking";
+import type { PickResult } from "./picking/picking";
+import { createMainColorAttachment, ensureTargets } from "./rendering/swapchain";
 
 export interface EngineOptions {
   canvas: HTMLCanvasElement;
@@ -135,6 +136,20 @@ export class Engine {
   private useMicroWorker = false;
   private resizeRaf: number | null = null;
   private brandingCleanup: (() => void) | null = null;
+  // Cached helpers to avoid per-frame allocations and module loads
+  private terrainRendererHelper: TerrainRenderer | null = null;
+  private drawCoarseFn: ((...args: any[]) => number) | null = null;
+  private drawMicroFn: ((...args: any[]) => number) | null = null;
+  private overlayFns: {
+    drawOverlayAabb: (...args: any[]) => number;
+    drawOverlayBlock: (...args: any[]) => number;
+    drawMicroGrid: (...args: any[]) => number;
+    drawMicroCellHighlight: (...args: any[]) => number;
+    drawChunkBounds: (...args: any[]) => number;
+  } | null = null;
+  private overlayMsOut: { overlayMs?: number } = {};
+  private debugScratch: Float32Array = new Float32Array(4);
+  private editingFns: any = null;
   // Physics
   private physics: Physics | null = null;
   private physicsEnabled = false;
@@ -193,6 +208,28 @@ export class Engine {
     return instance;
   }
 
+  private async requestGpuAdapter(): Promise<GPUAdapter | null> {
+    const gpu: any = (navigator as any).gpu;
+    if (!gpu) return null;
+    // Try multiple preferences to maximize chances on hybrid GPUs
+    const attempts: Array<any> = [
+      { powerPreference: "high-performance" },
+      { powerPreference: "low-power" },
+      {},
+      // Some Chromium builds expose a software fallback behind a flag
+      { forceFallbackAdapter: true },
+    ];
+    for (const opts of attempts) {
+      try {
+        const adapter = await gpu.requestAdapter(opts);
+        if (adapter) return adapter as GPUAdapter;
+      } catch {
+        // ignore and try next
+      }
+    }
+    return null;
+  }
+
   private async initialize(options: EngineOptions) {
     this.hooks = options.hooks;
     if (options.backgroundColor) {
@@ -206,9 +243,9 @@ export class Engine {
       throw new Error("WebGPU not supported in this browser");
     }
 
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await this.requestGpuAdapter();
     if (!adapter) {
-      throw new Error("Unable to acquire GPU adapter");
+      throw new Error("Unable to acquire GPU adapter. WebGPU may be disabled or unsupported. Enable WebGPU in your browser (chrome://flags/#enable-unsafe-webgpu), update GPU drivers, and on Windows ensure Direct3D 12 is available.");
     }
 
     this.device = await adapter.requestDevice();
@@ -239,64 +276,32 @@ export class Engine {
     }
 
     const overlaySrc = await loadOverlayShaderSource();
-    const overlayModule = this.device.createShaderModule({ code: overlaySrc });
-    this.overlayPipeline = createOverlayPipeline(this.device, this.format, overlayModule, this.sampleCount);
-
-    // Overlay resources: unit cube buffers and uniforms
     {
-      const positions = new Float32Array([
-        -0.5, -0.5,  0.5,  0.5, -0.5,  0.5,  0.5,  0.5,  0.5, -0.5,  0.5,  0.5,
-        -0.5, -0.5, -0.5,  0.5, -0.5, -0.5,  0.5,  0.5, -0.5, -0.5,  0.5, -0.5,
-      ]);
-      const indices = new Uint16Array([
-        0, 1, 2, 0, 2, 3,
-        1, 5, 6, 1, 6, 2,
-        5, 4, 7, 5, 7, 6,
-        4, 0, 3, 4, 3, 7,
-        3, 2, 6, 3, 6, 7,
-        4, 5, 1, 4, 1, 0,
-      ]);
-      this.overlayVertexBuffer = this.device.createBuffer({
-        size: positions.byteLength,
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-        mappedAtCreation: true,
-      });
-      new Float32Array(this.overlayVertexBuffer.getMappedRange()).set(positions);
-      this.overlayVertexBuffer.unmap();
-      this.overlayIndexBuffer = this.device.createBuffer({
-        size: indices.byteLength,
-        usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-        mappedAtCreation: true,
-      });
-      new Uint16Array(this.overlayIndexBuffer.getMappedRange()).set(indices);
-      this.overlayIndexBuffer.unmap();
-      this.overlayIndexCount = indices.length;
-
-      this.overlayMvpBuffer = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      this.overlayColorBuffer = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      this.overlayBindGroup = this.device.createBindGroup({
-        layout: this.overlayPipeline.getBindGroupLayout(1),
-        entries: [
-          { binding: 0, resource: { buffer: this.overlayMvpBuffer } },
-          { binding: 1, resource: { buffer: this.overlayColorBuffer } },
-        ],
-      });
-      this.device.queue.writeBuffer(this.overlayColorBuffer, 0, new Float32Array(this.overlayColor));
+      const pipelines = await import("./rendering/pipelines");
+      const { createOverlayResources } = pipelines as unknown as { createOverlayResources: typeof import("./rendering/pipelines").createOverlayResources };
+      const res = createOverlayResources(this.device, this.format, overlaySrc, this.sampleCount, this.overlayColor);
+      this.overlayPipeline = res.overlayPipeline;
+      this.overlayVertexBuffer = res.overlayVertexBuffer;
+      this.overlayIndexBuffer = res.overlayIndexBuffer;
+      this.overlayIndexCount = res.overlayIndexCount;
+      this.overlayMvpBuffer = res.overlayMvpBuffer;
+      this.overlayColorBuffer = res.overlayColorBuffer;
+      this.overlayBindGroup = res.overlayBindGroup;
     }
 
     // Micro grid (lines) pipeline and resources
     {
-      this.gridPipeline = createGridPipeline(this.device, this.format, overlayModule, this.sampleCount);
+      const gridSrc = await loadGridShaderSource();
       const gridVertices = this.buildMicroGridVertices();
-      this.gridVertexBuffer = this.device.createBuffer({ size: gridVertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-      new Float32Array(this.gridVertexBuffer.getMappedRange()).set(gridVertices);
-      this.gridVertexBuffer.unmap();
-      this.gridVertexCount = gridVertices.length / 3;
-      this.gridMvpBuffer = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      this.gridColorBuffer = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      this.gridBindGroup = this.device.createBindGroup({ layout: this.gridPipeline.getBindGroupLayout(1), entries: [ { binding: 0, resource: { buffer: this.gridMvpBuffer } }, { binding: 1, resource: { buffer: this.gridColorBuffer } } ] });
-      // Brighter grid with higher alpha to be easily visible
-      this.device.queue.writeBuffer(this.gridColorBuffer, 0, new Float32Array(this.gridColor));
+      const pipelines = await import("./rendering/pipelines");
+      const { createGridResources } = pipelines as unknown as { createGridResources: typeof import("./rendering/pipelines").createGridResources };
+      const res = createGridResources(this.device, this.format, gridSrc, this.sampleCount, gridVertices, this.gridColor);
+      this.gridPipeline = res.gridPipeline;
+      this.gridVertexBuffer = res.gridVertexBuffer;
+      this.gridVertexCount = res.gridVertexCount;
+      this.gridMvpBuffer = res.gridMvpBuffer;
+      this.gridColorBuffer = res.gridColorBuffer;
+      this.gridBindGroup = res.gridBindGroup;
     }
 
     // Scene uniforms (shared buffer) and instanced/base pipelines
@@ -350,6 +355,25 @@ export class Engine {
 
     // Attach small branding overlay (no-op in non-DOM envs)
     try { this.brandingCleanup = attachKoraBranding(options.canvas); } catch {}
+    // Cache renderer helpers to avoid per-frame requires and allocations
+    this.refreshTerrainRenderer();
+    // Preload editing functions for later synchronous calls
+    try { this.editingFns = await import("./voxels/editing"); } catch { this.editingFns = null; }
+    {
+      const renderer = await import("./rendering/renderer");
+      this.drawCoarseFn = renderer.drawCoarse;
+      this.drawMicroFn = renderer.drawMicro;
+    }
+    {
+      const overlay = await import("./rendering/overlay");
+      this.overlayFns = {
+        drawOverlayAabb: overlay.drawOverlayAabb,
+        drawOverlayBlock: overlay.drawOverlayBlock,
+        drawMicroGrid: overlay.drawMicroGrid,
+        drawMicroCellHighlight: overlay.drawMicroCellHighlight,
+        drawChunkBounds: overlay.drawChunkBounds,
+      };
+    }
   }
 
   private scheduleResize() {
@@ -362,16 +386,34 @@ export class Engine {
 
   
 
+  private refreshTerrainRenderer() {
+    this.terrainRendererHelper = new TerrainRenderer({
+      device: this.device,
+      basePipeline: this.pipeline,
+      instancedPipeline: this.instancedPipeline,
+      baseSceneBindGroup: this.baseSceneBindGroup,
+      instancedSceneBindGroup: this.sceneBindGroupInstanced,
+      styleBindGroup: this.styleBindGroup,
+      terrainBindGroup: this.terrainBindGroup,
+      debugBindGroup: this.debugBindGroup,
+    });
+  }
+
   private handleResize() {
     const canvas = this.context.canvas as HTMLCanvasElement;
     if (!canvas.isConnected) {
       return;
     }
-    canvas.width = canvas.clientWidth * window.devicePixelRatio;
-    canvas.height = canvas.clientHeight * window.devicePixelRatio;
-    this.recreateMsaaTargets(canvas.width, canvas.height);
-    this.camera.aspect = canvas.width / canvas.height;
-    this.hooks?.onResize?.({ width: canvas.width, height: canvas.height });
+    const targetW = Math.floor(canvas.clientWidth * window.devicePixelRatio);
+    const targetH = Math.floor(canvas.clientHeight * window.devicePixelRatio);
+    if (canvas.width === targetW && canvas.height === targetH) {
+      return;
+    }
+    canvas.width = targetW;
+    canvas.height = targetH;
+    this.recreateMsaaTargets(targetW, targetH);
+    this.camera.aspect = targetW / targetH;
+    this.hooks?.onResize?.({ width: targetW, height: targetH });
   }
 
   async loadScene(descriptor: SceneDescriptor) {
@@ -379,6 +421,7 @@ export class Engine {
       device: this.device,
       // Object uniforms are at group(1) in the base pipeline
       bindGroupLayout: this.pipeline.getBindGroupLayout(1),
+      objectUniformAllocator: this.objectUniformAllocator,
     };
     this.scene?.dispose();
     this.scene = new Scene(context, this.camera, this.hooks);
@@ -469,7 +512,10 @@ export class Engine {
             const tp = e.descriptor.transform.position as unknown as [number, number, number];
             const curPos = this.camera.position as unknown as [number, number, number];
             const curTarget = this.camera.target as unknown as [number, number, number];
-            const next = computeFollowCamera(curPos, curTarget, tp, this.followParams, fixedDt);
+            const useCollide = !!(this.followParams as any)?.collide?.enabled;
+            const next = useCollide
+              ? computeFollowCameraCollide(curPos, curTarget, tp, this.followParams, fixedDt, this.blockAccessor)
+              : computeFollowCamera(curPos, curTarget, tp, this.followParams, fixedDt);
             this.camera.position = new Float32Array(next.nextPos) as unknown as any;
             this.camera.target = new Float32Array(next.nextTarget) as unknown as any;
           }
@@ -532,8 +578,8 @@ export class Engine {
   /** Get linear velocity for a rigid body by entity id (if available). */
   getBodyLinearVelocity(entityId: string): Vec3 | null {
     if (!this.physicsEnabled || !this.physics) return null;
-    const fn = (this.physics as any).getLinearVelocity as ((id: string) => Vec3 | null) | undefined;
-    return fn ? fn(entityId) : null;
+    // Call directly on the physics instance to preserve `this` binding
+    return (this.physics as any).getLinearVelocity(entityId);
   }
 
   // --- Voxel physics config ---
@@ -790,9 +836,11 @@ export class Engine {
   // Debug controls: 0 none, 1 AO, 2 normals
   setDebugMode(mode: 0 | 1 | 2) {
     if (!this.debugBuffer) return;
-    const current = new Float32Array(4);
+    const current = this.debugScratch;
     current[0] = mode;
     current[1] = 1;
+    current[2] = 0;
+    current[3] = 0;
     this.device.queue.writeBuffer(this.debugBuffer, 0, current.buffer, 0, current.byteLength);
   }
 
@@ -855,64 +903,33 @@ export class Engine {
 
   // Place a coarse block adjacent to a hit face
   placeBlockAdjacent(hit: { block: [number, number, number]; face: "px" | "nx" | "py" | "ny" | "pz" | "nz" }, materialId: number) {
-    const [x, y, z] = hit.block;
-    const d = ((): [number, number, number] => {
-      switch (hit.face) {
-        case "px": return [1, 0, 0];
-        case "nx": return [-1, 0, 0];
-        case "py": return [0, 1, 0];
-        case "ny": return [0, -1, 0];
-        case "pz": return [0, 0, 1];
-        case "nz": return [0, 0, -1];
-      }
-    })();
-    const tx = x + d[0], ty = y + d[1], tz = z + d[2];
-    this.editCallbacks.setSolid?.(tx, ty, tz, materialId);
-    // Rebuild meshing around both cells
-    this.requestVoxelRebuildAround([x, y, z]);
-    this.requestVoxelRebuildAround([tx, ty, tz]);
+    const fn = this.editingFns?.placeBlockAdjacent;
+    if (fn) { fn(hit, materialId, this.editCallbacks, (b: [number, number, number]) => this.requestVoxelRebuildAround(b)); }
   }
 
   // Remove a coarse block at hit
   removeBlockAt(block: [number, number, number]) {
-    this.editCallbacks.setAir?.(block[0], block[1], block[2]);
-    this.requestVoxelRebuildAround(block);
-    // Physics: rebuild chunk collider
-    if (this.physicsEnabled && this.physics) {
-      this.rebuildCoarsePhysicsAroundBlock(block);
-    }
+    const fn = this.editingFns?.removeBlockAt;
+    if (fn) { fn(block, this.editCallbacks, (b: [number, number, number]) => this.requestVoxelRebuildAround(b), (b: [number, number, number]) => this.rebuildCoarsePhysicsAroundBlock(b), this.physicsEnabled); }
   }
 
   // Paint a single micro cell (ensuring micro exists)
   paintMicroCell(block: [number, number, number], cell: number, materialId: number) {
-    const mx = cell % MICRO_RES;
-    const my = Math.floor(cell / MICRO_RES) % MICRO_RES;
-    const mz = Math.floor(cell / (MICRO_RES * MICRO_RES));
-    const handle = this.editCallbacks.ensureMicro?.(block[0], block[1], block[2]);
-    if (handle == null) return;
-    this.editCallbacks.setMicroCell?.(block[0], block[1], block[2], mx, my, mz, materialId);
-    this.requestVoxelRebuildAround(block);
-    if (this.physicsEnabled && this.physics && this.voxelPhysicsConfig.buildMicro) {
-      // micro collider will be rebuilt inside upsertMicroFromContainer
-    }
+    const fn = this.editingFns?.paintMicroCell;
+    if (fn) { fn(block, cell, materialId, this.editCallbacks, (b: [number, number, number]) => this.requestVoxelRebuildAround(b)); }
+    // physics collider update happens in upsertMicroFromContainer upon rebuild
   }
 
   // Erase a micro cell if present
   eraseMicroCell(block: [number, number, number], cell: number) {
-    const mx = cell % MICRO_RES;
-    const my = Math.floor(cell / MICRO_RES) % MICRO_RES;
-    const mz = Math.floor(cell / (MICRO_RES * MICRO_RES));
-    this.editCallbacks.clearMicroCell?.(block[0], block[1], block[2], mx, my, mz);
-    this.requestVoxelRebuildAround(block);
-    if (this.physicsEnabled && this.physics && this.voxelPhysicsConfig.buildMicro) {
-      // micro collider removed in removeMicroRenderable when geometry cleared
-    }
+    const fn = this.editingFns?.eraseMicroCell;
+    if (fn) { fn(block, cell, this.editCallbacks, (b: [number, number, number]) => this.requestVoxelRebuildAround(b)); }
   }
 
   // Collapse a micro block at (x,y,z) to solid/air if uniform/empty
   collapseMicroIfUniformAt(block: [number, number, number]) {
-    this.editCallbacks.collapseMicroIfUniform?.(block[0], block[1], block[2]);
-    this.requestVoxelRebuildAround(block);
+    const fn = this.editingFns?.collapseMicroIfUniformAt;
+    if (fn) { fn(block, this.editCallbacks, (b: [number, number, number]) => this.requestVoxelRebuildAround(b)); }
   }
 
   // Request rebuild for surrounding geometry (naive: rebuild whole chunk-sized area for now)
@@ -948,13 +965,11 @@ export class Engine {
       interleaved[b + 6] = uvs[i * 2 + 0];
       interleaved[b + 7] = uvs[i * 2 + 1];
     }
-    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    new Float32Array(vb.getMappedRange()).set(interleaved);
-    vb.unmap();
+    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(vb, 0, interleaved.buffer, 0, interleaved.byteLength);
     const idxArray = indices.some(i => i > 65535) ? new Uint32Array(indices) : new Uint16Array(indices);
-    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    if (idxArray instanceof Uint32Array) new Uint32Array(indexBuffer.getMappedRange()).set(idxArray); else new Uint16Array(indexBuffer.getMappedRange()).set(idxArray);
-    indexBuffer.unmap();
+    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(indexBuffer, 0, idxArray.buffer, idxArray.byteOffset, idxArray.byteLength);
     const uniformBuffer = this.objectUniformAllocator.getBuffer();
     const slot = this.objectUniformAllocator.allocateSlot();
     const offsetBytes = this.objectUniformAllocator.getOffsetBytes(slot);
@@ -1011,8 +1026,7 @@ export class Engine {
       } catch {}
     }
 
-    // Create GPU buffers
-    // Interleave into one Float32Array matching VERTEX_BYTE_STRIDE (pos, normal, uv)
+    // Create GPU buffers    // Interleave into one Float32Array matching VERTEX_BYTE_STRIDE (pos, normal, uv)
     const vertexCount = positions.length / 3;
     const interleaved = new Float32Array(vertexCount * 8);
     for (let i = 0; i < vertexCount; i++) {
@@ -1026,24 +1040,20 @@ export class Engine {
       interleaved[b + 6] = uvs[i * 2 + 0];
       interleaved[b + 7] = uvs[i * 2 + 1];
     }
-    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    new Float32Array(vb.getMappedRange()).set(interleaved);
-    vb.unmap();
+    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(vb, 0, interleaved.buffer, 0, interleaved.byteLength);
 
     const idxArray = indices.some(i => i > 65535) ? new Uint32Array(indices) : new Uint16Array(indices);
-    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    if (idxArray instanceof Uint32Array) {
-      new Uint32Array(indexBuffer.getMappedRange()).set(idxArray);
-    } else {
-      new Uint16Array(indexBuffer.getMappedRange()).set(idxArray);
-    }
-    indexBuffer.unmap();
+    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(indexBuffer, 0, idxArray.buffer, idxArray.byteOffset, idxArray.byteLength);
     const buildMs = performance.now() - t0;
 
     const uniformBuffer = this.objectUniformAllocator.getBuffer();
     const slot = this.objectUniformAllocator.allocateSlot();
     const offsetBytes = this.objectUniformAllocator.getOffsetBytes(slot);
     const bindGroup = this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: uniformBuffer, offset: offsetBytes, size: 44 * 4 } }] });
+    // Initialize per-object uniforms at the allocated offset
+    this.writeObjectUniformsAt(uniformBuffer, offsetBytes, block, [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1);
 
     // Replace any existing micro renderable for this block
     const existingIndex = this.microRenderables.findIndex((r) => r.block[0] === block[0] && r.block[1] === block[1] && r.block[2] === block[2]);
@@ -1238,18 +1248,17 @@ export class Engine {
       interleaved[b + 6] = uvs[i * 2 + 0];
       interleaved[b + 7] = uvs[i * 2 + 1];
     }
-    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    new Float32Array(vb.getMappedRange()).set(interleaved);
-    vb.unmap();
+    const vb = this.device.createBuffer({ size: interleaved.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(vb, 0, interleaved.buffer, 0, interleaved.byteLength);
     const idxArray = indices;
-    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
-    if (idxArray instanceof Uint32Array) new Uint32Array(indexBuffer.getMappedRange()).set(idxArray); else new Uint16Array(indexBuffer.getMappedRange()).set(idxArray);
-    indexBuffer.unmap();
+    const indexBuffer = this.device.createBuffer({ size: idxArray.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(indexBuffer, 0, idxArray.buffer, idxArray.byteOffset, idxArray.byteLength);
     const uniformBuffer = this.objectUniformAllocator.getBuffer();
     const slot = this.objectUniformAllocator.allocateSlot();
     const offsetBytes = this.objectUniformAllocator.getOffsetBytes(slot);
     const bindGroup = this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: uniformBuffer, offset: offsetBytes, size: 44 * 4 } }] });
-    this.writeObjectUniforms(uniformBuffer, block, [1, 1, 1], 0.0, 0.7, 1.0, [0, 0, 0]);
+    // Initialize per-object uniforms at the allocated offset
+    this.writeObjectUniformsAt(uniformBuffer, offsetBytes, block, [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1);
     const existingIndex = this.microRenderables.findIndex((r) => r.block[0] === block[0] && r.block[1] === block[1] && r.block[2] === block[2]);
     const entry = { block, vertexBuffer: vb, indexBuffer, indexFormat: idxArray instanceof Uint32Array ? "uint32" as const : "uint16" as const, indexCount: idxArray.length, uniformOffset: offsetBytes, bindGroup } as any;
     if (existingIndex >= 0) {
@@ -1325,6 +1334,11 @@ export class Engine {
       this.physics = null;
       this.physicsEnabled = false;
     }
+    // Clear cached helpers
+    this.terrainRendererHelper = null;
+    this.drawCoarseFn = null;
+    this.drawMicroFn = null;
+    this.overlayFns = null;
   }
 
   setMicroMeshingEnabled(enabled: boolean) {
@@ -1344,32 +1358,16 @@ export class Engine {
 
   // Picking using coarse DDA + optional micro DDA when world data is provided
   pickFromNdc(ndcX: number, ndcY: number): PickResult {
-    // Build a ray in world space from camera through NDC
-    const invVP = mat4.invert(mat4.create(), mat4.multiply(mat4.create(), this.camera.projectionMatrix, this.camera.viewMatrix));
-    if (!invVP) return null;
-    // WebGPU/Vulkan NDC depth is in [0, 1] (not [-1, 1])
-    const near = this.unproject(ndcX, ndcY, 0, invVP);
-    const far = this.unproject(ndcX, ndcY, 1, invVP);
-    const dir = [far[0] - near[0], far[1] - near[1], far[2] - near[2]] as [number, number, number];
-    const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
-    const ray: Ray = { origin: [near[0], near[1], near[2]], direction: [dir[0] / len, dir[1] / len, dir[2] / len] };
-    if (!this.blockAccessor) {
-      return null;
-    }
-    const hit = ddaCoarse(ray, this.blockAccessor);
-    if (!hit) return null;
-    const blockCoords = hit.block;
-    const block = this.blockAccessor(blockCoords[0], blockCoords[1], blockCoords[2]) as Block;
-    if (block && block.kind === "micro" && this.resolveMicro) {
-      const mc = this.resolveMicro(block.handle);
-      if (mc) {
-        const microHit = ddaMicro(ray, blockCoords, (i) => mc.getMaterialAt(i) != null);
-        if (microHit) {
-          return { type: "micro", block: blockCoords, cell: microHit.cell, localFace: microHit.localFace };
-        }
-      }
-    }
-    return { type: "coarse", block: blockCoords, face: hit.face };
+    return pickFromNdcInternal(
+      {
+        viewMatrix: this.camera.viewMatrix,
+        projectionMatrix: this.camera.projectionMatrix,
+        blockAccessor: this.blockAccessor,
+        resolveMicro: this.resolveMicro as any,
+      },
+      ndcX,
+      ndcY,
+    );
   }
 
   private unproject(x: number, y: number, z: number, invVP: mat4): [number, number, number] {
@@ -1385,9 +1383,7 @@ export class Engine {
   }
 
   private drawFrame() {
-    if (!this.scene) {
-      return;
-    }
+    // Proceed with render pass even if scene is not yet loaded to keep attachments configured
     // Keep attachments in sync with current canvas backbuffer size
     const canvas = this.context.canvas as HTMLCanvasElement;
     const expectedW = canvas.width;
@@ -1399,20 +1395,12 @@ export class Engine {
     const commandEncoder = this.device.createCommandEncoder();
     const tDrawStart = performance.now();
     const swapView = canvasTexture.createView();
-    const colorAttachment: GPURenderPassColorAttachment = this.sampleCount > 1
-      ? {
-          view: (this.msaaColorTexture as GPUTexture).createView(),
-          resolveTarget: swapView,
-          clearValue: { r: this.backgroundColor[0], g: this.backgroundColor[1], b: this.backgroundColor[2], a: this.backgroundColor[3] },
-          loadOp: "clear",
-          storeOp: "store",
-        }
-      : {
-          view: swapView,
-          clearValue: { r: this.backgroundColor[0], g: this.backgroundColor[1], b: this.backgroundColor[2], a: this.backgroundColor[3] },
-          loadOp: "clear",
-          storeOp: "store",
-        };
+    const colorAttachment: GPURenderPassColorAttachment = createMainColorAttachment(
+      this.sampleCount,
+      this.msaaColorTexture,
+      swapView,
+      { r: this.backgroundColor[0], g: this.backgroundColor[1], b: this.backgroundColor[2], a: this.backgroundColor[3] }
+    );
     const renderPass = commandEncoder.beginRenderPass({
       colorAttachments: [colorAttachment],
       depthStencilAttachment: {
@@ -1434,163 +1422,146 @@ export class Engine {
     // Write scene uniforms once per frame
     writeSceneUniforms(this.device.queue, this.sceneUniformBuffer, camOnce as unknown as [number, number, number], vpOnce);
 
-    {
-      const terrainRenderer = new TerrainRenderer({
-        device: this.device,
-        basePipeline: this.pipeline,
-        instancedPipeline: this.instancedPipeline,
-        baseSceneBindGroup: this.baseSceneBindGroup,
-        instancedSceneBindGroup: this.sceneBindGroupInstanced,
-        styleBindGroup: this.styleBindGroup,
-        terrainBindGroup: this.terrainBindGroup,
-        debugBindGroup: this.debugBindGroup,
-      });
-      drawCalls += terrainRenderer.drawSceneEntities(renderPass, this.scene.getRenderables());
+    if (this.scene && this.terrainRendererHelper) {
+      drawCalls += this.terrainRendererHelper.drawSceneEntities(renderPass, this.scene.getRenderables());
     }
 
-    // Draw coarse renderables
-    for (const r of this.coarseRenderables) {
-      this.writeObjectUniforms(this.objectUniformAllocator.getBuffer(), [0, 0, 0], [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1);
-      renderPass.setPipeline(this.pipeline);
-      renderPass.setBindGroup(0, this.baseSceneBindGroup);
-      renderPass.setBindGroup(2, this.styleBindGroup);
-      renderPass.setBindGroup(4, this.terrainBindGroup);
-      renderPass.setBindGroup(3, this.debugBindGroup);
-      renderPass.setVertexBuffer(0, r.vertexBuffer);
-      renderPass.setIndexBuffer(r.indexBuffer, r.indexFormat);
-      renderPass.setBindGroup(1, this.objectBindGroup);
-      renderPass.drawIndexed(r.indexCount, 1, 0, 0, 0);
-      drawCalls += 1;
+    // Draw coarse renderables via renderer helper
+    if (this.drawCoarseFn) {
+      drawCalls += this.drawCoarseFn(
+        renderPass,
+        this.coarseRenderables as any,
+        {
+          basePipeline: this.pipeline,
+          baseSceneBindGroup: this.baseSceneBindGroup,
+          styleBindGroup: this.styleBindGroup,
+          terrainBindGroup: this.terrainBindGroup,
+          debugBindGroup: this.debugBindGroup,
+        },
+        (offset: number) => this.writeObjectUniformsAt(this.objectUniformAllocator.getBuffer(), offset, [0, 0, 0], [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1),
+      );
     }
 
-    // Draw micro renderables
-    for (const r of this.microRenderables) {
-      this.writeObjectUniforms(this.objectUniformAllocator.getBuffer(), r.block, [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1);
-      renderPass.setPipeline(this.pipeline);
-      renderPass.setBindGroup(0, this.baseSceneBindGroup);
-      renderPass.setBindGroup(2, this.styleBindGroup);
-      renderPass.setBindGroup(4, this.terrainBindGroup);
-      renderPass.setBindGroup(3, this.debugBindGroup);
-      renderPass.setVertexBuffer(0, r.vertexBuffer);
-      renderPass.setIndexBuffer(r.indexBuffer, r.indexFormat);
-      renderPass.setBindGroup(1, this.objectBindGroup);
-      renderPass.drawIndexed(r.indexCount, 1, 0, 0, 0);
-      drawCalls += 1;
+    // Draw micro renderables via renderer helper
+    if (this.drawMicroFn) {
+      drawCalls += this.drawMicroFn(
+        renderPass,
+        this.microRenderables as any,
+        {
+          basePipeline: this.pipeline,
+          baseSceneBindGroup: this.baseSceneBindGroup,
+          styleBindGroup: this.styleBindGroup,
+          terrainBindGroup: this.terrainBindGroup,
+          debugBindGroup: this.debugBindGroup,
+        },
+        (offset: number, block: [number, number, number]) => this.writeObjectUniformsAt(this.objectUniformAllocator.getBuffer(), offset, block, [1, 1, 1], this.terrainMetallic, this.terrainRoughness, 1.0, [0, 0, 0], 1),
+      );
     }
 
     // Overlay
     const tMainEnd = performance.now();
     this.lastTimings.drawMainMs = tMainEnd - tDrawStart;
-    if (this.overlayAabb) {
-      const tOverlayStart = performance.now();
-      const vp = vpOnce;
-      const min = this.overlayAabb.min;
-      const max = this.overlayAabb.max;
-      const sizeX = Math.max(0.0001, (max[0] - min[0] + 1) * this.overlayScale);
-      const sizeY = Math.max(0.0001, (max[1] - min[1] + 1) * this.overlayScale);
-      const sizeZ = Math.max(0.0001, (max[2] - min[2] + 1) * this.overlayScale);
-      const centerX = min[0] + (max[0] - min[0] + 1) * 0.5;
-      const centerY = min[1] + (max[1] - min[1] + 1) * 0.5;
-      const centerZ = min[2] + (max[2] - min[2] + 1) * 0.5;
-      const model = this.modelScratch;
-      mat4.identity(model);
-      mat4.translate(model, model, [centerX, centerY, centerZ]);
-      mat4.scale(model, model, [sizeX, sizeY, sizeZ]);
-      const mvp = mat4.multiply(this.mvpScratch, vp as unknown as mat4, model) as unknown as Float32Array;
-      this.device.queue.writeBuffer(this.overlayMvpBuffer, 0, (mvp as unknown as Float32Array).buffer, 0, 64);
-      renderPass.setPipeline(this.overlayPipeline);
-      renderPass.setVertexBuffer(0, this.overlayVertexBuffer);
-      renderPass.setIndexBuffer(this.overlayIndexBuffer, "uint16");
-      renderPass.setBindGroup(1, this.overlayBindGroup);
-      renderPass.drawIndexed(this.overlayIndexCount, 1, 0, 0, 0);
-      drawCalls += 1;
-      const tOverlayEnd = performance.now();
-      this.lastTimings.overlayMs = tOverlayEnd - tOverlayStart;
-    } else if (this.overlayBlock) {
-      const tOverlayStart = performance.now();
-      const vp = vpOnce;
-      const model = this.modelScratch;
-      const block = this.overlayBlock as [number, number, number];
-      mat4.identity(model);
-      mat4.translate(model, model, [block[0] + 0.5, block[1] + 0.5, block[2] + 0.5]);
-      mat4.scale(model, model, [this.overlayScale, this.overlayScale, this.overlayScale]);
-      const mvp = mat4.multiply(this.mvpScratch, vp as unknown as mat4, model) as unknown as Float32Array;
-      this.device.queue.writeBuffer(this.overlayMvpBuffer, 0, (mvp as unknown as Float32Array).buffer, 0, 64);
-
-      renderPass.setPipeline(this.overlayPipeline);
-      renderPass.setVertexBuffer(0, this.overlayVertexBuffer);
-      renderPass.setIndexBuffer(this.overlayIndexBuffer, "uint16");
-      renderPass.setBindGroup(1, this.overlayBindGroup);
-      renderPass.drawIndexed(this.overlayIndexCount, 1, 0, 0, 0);
-      drawCalls += 1;
-      const tOverlayEnd = performance.now();
-      this.lastTimings.overlayMs = tOverlayEnd - tOverlayStart;
+    if (this.overlayFns) {
+      if (this.overlayAabb) {
+        this.overlayMsOut.overlayMs = 0;
+        drawCalls += this.overlayFns.drawOverlayAabb(
+          renderPass,
+          this.device,
+          vpOnce as unknown as Float32Array,
+          this.overlayAabb,
+          this.overlayScale,
+          this.mvpScratch as unknown as Float32Array,
+          this.modelScratch,
+          this.overlayMvpBuffer,
+          this.overlayPipeline,
+          this.overlayVertexBuffer,
+          this.overlayIndexBuffer,
+          this.overlayBindGroup,
+          this.overlayIndexCount,
+          this.overlayMsOut
+        );
+        this.lastTimings.overlayMs = this.overlayMsOut.overlayMs ?? 0;
+      } else if (this.overlayBlock) {
+        drawCalls += this.overlayFns.drawOverlayBlock(
+          renderPass,
+          this.device,
+          vpOnce as unknown as Float32Array,
+          this.overlayBlock as [number, number, number],
+          this.overlayScale,
+          this.mvpScratch as unknown as Float32Array,
+          this.modelScratch,
+          this.overlayMvpBuffer,
+          this.overlayPipeline,
+          this.overlayVertexBuffer,
+          this.overlayIndexBuffer,
+          this.overlayBindGroup,
+          this.overlayIndexCount
+        );
+      }
     }
 
     // Micro grid + hovered cell highlight
-    if (this.microOverlayBlock && this.gridEnabled) {
-      const vp = vpOnce;
-      const model = this.modelScratch;
-      mat4.identity(model);
-      mat4.translate(model, model, [this.microOverlayBlock[0] + 0.5, this.microOverlayBlock[1] + 0.5, this.microOverlayBlock[2] + 0.5]);
-      const mvp = mat4.multiply(this.mvpScratch, vp as unknown as mat4, model) as unknown as Float32Array;
-      this.device.queue.writeBuffer(this.gridMvpBuffer, 0, (mvp as unknown as Float32Array).buffer, 0, 64);
-      renderPass.setPipeline(this.gridPipeline);
-      renderPass.setVertexBuffer(0, this.gridVertexBuffer);
-      renderPass.setBindGroup(1, this.gridBindGroup);
-      renderPass.draw(this.gridVertexCount, 1, 0, 0);
-      drawCalls += 1;
-
+    if (this.microOverlayBlock && this.gridEnabled && this.overlayFns) {
+      drawCalls += this.overlayFns.drawMicroGrid(
+        renderPass,
+        this.device,
+        vpOnce as unknown as Float32Array,
+        this.microOverlayBlock,
+        this.mvpScratch as unknown as Float32Array,
+        this.modelScratch,
+        this.gridMvpBuffer,
+        this.gridPipeline,
+        this.gridVertexBuffer,
+        this.gridBindGroup,
+        this.gridVertexCount
+      );
       if (this.microOverlayCell != null && this.gridEnabled) {
-        // Draw a small translucent box around hovered cell	reuse overlay pipeline with scaled/offset model
-        const cx = this.microOverlayCell % MICRO_RES;
-        const cy = Math.floor(this.microOverlayCell / MICRO_RES) % MICRO_RES;
-        const cz = Math.floor(this.microOverlayCell / (MICRO_RES * MICRO_RES));
-        const modelCell = this.modelScratch2;
-        mat4.identity(modelCell);
-        const s = 1 / MICRO_RES;
-        mat4.translate(modelCell, modelCell, [this.microOverlayBlock[0] + (cx + 0.5) * s, this.microOverlayBlock[1] + (cy + 0.5) * s, this.microOverlayBlock[2] + (cz + 0.5) * s]);
-        mat4.scale(modelCell, modelCell, [s * this.microCellOverlayScale, s * this.microCellOverlayScale, s * this.microCellOverlayScale]);
-        const mvpCell = mat4.multiply(this.mvpScratch, vp as unknown as mat4, modelCell) as unknown as Float32Array;
-        this.device.queue.writeBuffer(this.overlayMvpBuffer, 0, (mvpCell as unknown as Float32Array).buffer, 0, 64);
-        // Use lighter color for cell highlight; slightly higher alpha
-        this.overlayColorScratch[0] = this.microCellOverlayColor[0];
-        this.overlayColorScratch[1] = this.microCellOverlayColor[1];
-        this.overlayColorScratch[2] = this.microCellOverlayColor[2];
-        this.overlayColorScratch[3] = this.microCellOverlayColor[3];
-        this.device.queue.writeBuffer(this.overlayColorBuffer, 0, this.overlayColorScratch.buffer, 0, this.overlayColorScratch.byteLength);
-        renderPass.setPipeline(this.overlayPipeline);
-        renderPass.setVertexBuffer(0, this.overlayVertexBuffer);
-        renderPass.setIndexBuffer(this.overlayIndexBuffer, "uint16");
-        renderPass.setBindGroup(1, this.overlayBindGroup);
-        renderPass.drawIndexed(this.overlayIndexCount, 1, 0, 0, 0);
-        drawCalls += 1;
-        // Restore overlay color
-        this.overlayColorScratch[0] = this.overlayColor[0];
-        this.overlayColorScratch[1] = this.overlayColor[1];
-        this.overlayColorScratch[2] = this.overlayColor[2];
-        this.overlayColorScratch[3] = this.overlayColor[3];
-        this.device.queue.writeBuffer(this.overlayColorBuffer, 0, this.overlayColorScratch.buffer, 0, this.overlayColorScratch.byteLength);
+        drawCalls += this.overlayFns.drawMicroCellHighlight(
+          renderPass,
+          this.device,
+          vpOnce as unknown as Float32Array,
+          this.microOverlayBlock,
+          this.microOverlayCell as number,
+          MICRO_RES,
+          this.microCellOverlayScale,
+          this.mvpScratch as unknown as Float32Array,
+          this.modelScratch2,
+          this.overlayMvpBuffer,
+          this.overlayPipeline,
+          this.overlayVertexBuffer,
+          this.overlayIndexBuffer,
+          this.overlayBindGroup,
+          this.overlayIndexCount,
+          this.overlayColorBuffer,
+          this.overlayColorScratch,
+          this.microCellOverlayColor,
+          this.overlayColor
+        );
       }
     }
 
     // Chunk bounds overlay
-    if (this.showChunkBounds && this.boundsVertexBuffer) {
-      const vp = vpOnce;
-      const model = this.modelScratch;
-      mat4.identity(model);
-      const mvp = mat4.multiply(this.mvpScratch, vp as unknown as mat4, model) as unknown as Float32Array;
-      this.device.queue.writeBuffer(this.gridMvpBuffer, 0, (mvp as unknown as Float32Array).buffer, 0, 64);
-      // Use grid pipeline and a distinct color
-      this.overlayColorScratch[0] = 1.0; this.overlayColorScratch[1] = 0.6; this.overlayColorScratch[2] = 0.2; this.overlayColorScratch[3] = 0.6;
-      this.device.queue.writeBuffer(this.gridColorBuffer, 0, this.overlayColorScratch.buffer, 0, this.overlayColorScratch.byteLength);
-      renderPass.setPipeline(this.gridPipeline);
-      renderPass.setVertexBuffer(0, this.boundsVertexBuffer);
-      renderPass.setBindGroup(1, this.gridBindGroup);
-      renderPass.draw(this.boundsVertexCount, 1, 0, 0);
-      drawCalls += 1;
-      // Restore grid color
-      this.device.queue.writeBuffer(this.gridColorBuffer, 0, new Float32Array(this.gridColor));
+    if (this.showChunkBounds && this.boundsVertexBuffer && this.overlayFns) {
+      drawCalls += this.overlayFns.drawChunkBounds(
+        renderPass,
+        this.device,
+        vpOnce as unknown as Float32Array,
+        this.mvpScratch as unknown as Float32Array,
+        this.modelScratch,
+        this.gridMvpBuffer,
+        this.gridPipeline,
+        this.boundsVertexBuffer,
+        this.gridBindGroup,
+        this.boundsVertexCount,
+        this.gridColorBuffer,
+        this.overlayColorScratch,
+        [1.0, 0.6, 0.2, 0.6]
+      );
+      this.gridColorScratch[0] = this.gridColor[0];
+      this.gridColorScratch[1] = this.gridColor[1];
+      this.gridColorScratch[2] = this.gridColor[2];
+      this.gridColorScratch[3] = this.gridColor[3];
+      this.device.queue.writeBuffer(this.gridColorBuffer, 0, this.gridColorScratch.buffer, 0, this.gridColorScratch.byteLength);
     }
 
     renderPass.end();
@@ -1621,30 +1592,14 @@ export class Engine {
   }
 
   private recreateMsaaTargets(width: number, height: number) {
-    const w = Math.max(1, Math.floor(width));
-    const h = Math.max(1, Math.floor(height));
-    // Depth (MSAA-aware)
-    const depth = recreateDepthTexture(this.device, this.depthTexture ?? null, w, h, this.sampleCount);
-    this.depthTexture = depth.texture;
-    this.depthWidth = depth.width;
-    this.depthHeight = depth.height;
-    // Multisampled color target (if enabled)
-    if (this.sampleCount > 1) {
-      if (this.msaaColorTexture) {
-        try { this.msaaColorTexture.destroy(); } catch {}
-      }
-      this.msaaColorTexture = this.device.createTexture({
-        size: { width: w, height: h },
-        format: this.format,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
-        sampleCount: this.sampleCount,
-      });
-    } else if (this.msaaColorTexture) {
-      try { this.msaaColorTexture.destroy(); } catch {}
-      this.msaaColorTexture = null;
-    }
-    this.colorWidth = w;
-    this.colorHeight = h;
+    const out = ensureTargets(this.device, this.format, this.sampleCount, this.depthTexture ?? null, this.msaaColorTexture, width, height);
+    this.depthTexture = out.depthTexture;
+    this.msaaColorTexture = out.msaaColorTexture;
+    this.colorWidth = out.colorWidth;
+    this.colorHeight = out.colorHeight;
+    // Depth size mirror
+    this.depthWidth = this.colorWidth;
+    this.depthHeight = this.colorHeight;
   }
 
   
@@ -1692,13 +1647,11 @@ export class Engine {
     this.device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, { width: w, height: h });
     this.terrainTextureView = tex.createView();
     this.terrainBindGroup = this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(4), entries: [ { binding: 0, resource: { buffer: this.terrainBuffer } }, { binding: 1, resource: this.terrainSampler }, { binding: 2, resource: this.terrainTextureView! } ] });
+    this.refreshTerrainRenderer();
   }
 }
 
-export type PickResult =
-  | { type: "coarse"; block: [number, number, number]; face: "px" | "nx" | "py" | "ny" | "pz" | "nz" }
-  | { type: "micro"; block: [number, number, number]; cell: number; localFace: "px" | "nx" | "py" | "ny" | "pz" | "nz" }
-  | null;
+export type { PickResult } from "./picking/picking";
 
 export type { BlockAccessor };
 

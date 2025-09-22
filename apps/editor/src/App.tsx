@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { Toolbar, ToolbarGroup, Button, Panel } from "@ugc/ui";
 import { useEditorStore } from "@ugc/state";
 import type { SceneDescriptor } from "@ugc/types";
@@ -8,6 +8,7 @@ import { Inspector } from "./components/Inspector";
 import { ScriptEditor } from "./components/ScriptEditor";
 import { usePublisher } from "./hooks/usePublisher";
 import { useSimulationRunner } from "./hooks/useSimulationRunner";
+import { getEditorShortcutAction } from "./shortcuts";
 
 export function App() {
   const scenes = useEditorStore((state) => state.scenes);
@@ -21,6 +22,58 @@ export function App() {
     () => scenes.find((scene) => scene.id === activeSceneId) ?? null,
     [scenes, activeSceneId]
   );
+  const addEntity = useEditorStore((s) => s.addEntity);
+  const removeEntity = useEditorStore((s) => s.removeEntity);
+  const duplicateEntity = useEditorStore((s) => s.duplicateEntity);
+  const renameEntity = useEditorStore((s) => s.renameEntity);
+  const selectedEntityId = useEditorStore((s) => s.selectedEntityId);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = getEditorShortcutAction(e);
+      if (!action) return;
+      if (!activeScene) return;
+      if (action === "addCube") {
+        e.preventDefault();
+        const id = "cube-" + Math.random().toString(36).slice(2, 7);
+        addEntity(activeScene.id, {
+          id,
+          name: "Cube",
+          primitive: "cube",
+          transform: { position: [0, 0.5, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          script: "export function onUpdate() {}",
+        } as any);
+      } else if (action === "deleteSelected") {
+        if (!selectedEntityId) return;
+        e.preventDefault();
+        if (window.confirm("Delete selected entity?")) {
+          removeEntity(activeScene.id, selectedEntityId);
+        }
+      } else if (action === "deleteSelectedForce") {
+        if (!selectedEntityId) return;
+        e.preventDefault();
+        removeEntity(activeScene.id, selectedEntityId);
+      } else if (action === "duplicateSelected") {
+        if (!selectedEntityId) return;
+        e.preventDefault();
+        duplicateEntity(activeScene.id, selectedEntityId);
+      } else if (action === "groupSelected") {
+        // Scaffold: future grouping implementation
+        e.preventDefault();
+        // no-op for now
+      } else if (action === "renameSelected") {
+        if (!selectedEntityId) return;
+        e.preventDefault();
+        const current = activeScene.entities.find((e) => e.id === selectedEntityId);
+        const next = window.prompt("Rename selected entity", current?.name ?? "");
+        if (next && next.trim()) {
+          renameEntity(activeScene.id, selectedEntityId, next.trim());
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeScene, addEntity, removeEntity, duplicateEntity, selectedEntityId]);
 
   const { publishScene, status: publishStatus, lastResult } = usePublisher();
   const { runSimulation, status: simulationStatus, job: simulationJob, error: simulationError, isBusy: isSimulationBusy } = useSimulationRunner();

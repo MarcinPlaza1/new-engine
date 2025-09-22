@@ -43,20 +43,20 @@ struct StyleUniforms {
 var<uniform> style : StyleUniforms;
 
 struct DebugUniforms {
-  mode : f32;   // 0: none, 1: AO, 2: normals
-  scale : f32;  // debug scale (unused for AO)
-  pad0 : f32;
-  pad1 : f32;
+  mode : f32,   // 0: none, 1: AO, 2: normals
+  scale : f32,  // debug scale (unused for AO)
+  pad0 : f32,
+  pad1 : f32,
 };
 
 @group(3) @binding(0)
 var<uniform> debug : DebugUniforms;
 
 struct TerrainUniforms {
-  scale : f32;    // UV scale (tiles per world unit)
-  enabled : f32;  // 0/1
-  pad0 : f32;
-  pad1 : f32;
+  scale : f32,    // UV scale (tiles per world unit)
+  enabled : f32,  // 0/1
+  pad0 : f32,
+  pad1 : f32,
 };
 
 @group(4) @binding(0)

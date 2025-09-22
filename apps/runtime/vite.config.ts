@@ -10,6 +10,9 @@ const resolvePkg = (pkg: string) => path.resolve(__dirname, `../../packages/${pk
 
 export default defineConfig({
   plugins: [react()],
+  worker: {
+    format: "es",
+  },
   test: {
     environment: "jsdom",
     globals: true,
@@ -26,6 +29,7 @@ export default defineConfig({
       "@ugc/voxels": resolvePkg("voxels"),
       "@ugc/ui": resolvePkg("ui"),
       "@ugc/state": resolvePkg("state"),
+      "@ugc/wasm": path.resolve(__dirname, "../../packages/wasm/pkg"),
     },
   },
 });

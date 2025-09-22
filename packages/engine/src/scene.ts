@@ -1,4 +1,5 @@
 import { mat3, mat4 } from "gl-matrix";
+import { extractFrustumPlanes as extractPlanesExt, transformAabb as transformAabbExt, sphereIntersectsFrustum as sphereIntersectsFrustumExt, transformSphere as transformSphereExt, writeEntityUniforms } from "./scene/ops";
 import type {
   EngineHooks,
   MeshAssetData,
@@ -30,7 +31,9 @@ interface RenderEntity {
   indexBuffer: GPUBuffer;
   indexFormat: GPUIndexFormat;
   indexCount: number;
-  uniformBuffer: GPUBuffer;
+  // When using ring buffer, we don't allocate per-entity buffers; instead store offsets
+  uniformBuffer?: GPUBuffer;
+  uniformOffsetBytes?: number;
   bindGroup: GPUBindGroup;
   compiledScript?: (deltaTime: number, host: ScriptHostEntity) => void;
   objectAabb: { min: [number, number, number]; max: [number, number, number] };
@@ -288,6 +291,7 @@ function sphereIntersectsFrustum(center: [number, number, number], radius: numbe
 }
 
 function writeUniformData(
+  this: { context: EngineContext },
   entity: RenderEntity,
   queue: GPUQueue
 ) {
@@ -298,13 +302,23 @@ function writeUniformData(
   const material = resolveMaterial(entity.descriptor);
 
   const uniformData = new Float32Array(UNIFORM_FLOAT_COUNT);
-  uniformData.set(modelMatrix, 0);                // 0..15
-  uniformData.set(normalMatrix4, 16);             // 16..31
-  uniformData.set(material.baseColor, 32);        // 32..35
-  uniformData.set([material.metallic, material.roughness, material.ambientOcclusion, 0], 36); // 36..39
-  uniformData.set([material.emissiveColor[0], material.emissiveColor[1], material.emissiveColor[2], 0], 40); // 40..43
+  uniformData.set(modelMatrix, 0);
+  uniformData.set(normalMatrix4, 16);
+  uniformData.set(material.baseColor, 32);
+  uniformData.set([material.metallic, material.roughness, material.ambientOcclusion, 0], 36);
+  uniformData.set([material.emissiveColor[0], material.emissiveColor[1], material.emissiveColor[2], 0], 40);
 
-  queue.writeBuffer(entity.uniformBuffer, 0, uniformData.buffer, 0, uniformData.byteLength);
+  if ((entity as any).uniformOffsetBytes != null && !(entity as any).uniformBuffer) {
+    // Shared ring buffer path
+    const ctx: any = (this as any).context;
+    const allocator = ctx.objectUniformAllocator;
+    if (allocator) {
+      queue.writeBuffer(allocator.getBuffer(), (entity as any).uniformOffsetBytes, uniformData.buffer, 0, uniformData.byteLength);
+      return;
+    }
+  }
+  // Fallback: per-entity buffer
+  queue.writeBuffer(entity.uniformBuffer as GPUBuffer, 0, uniformData.buffer, 0, uniformData.byteLength);
 }
 
 export class Scene {
@@ -333,7 +347,7 @@ export class Scene {
     for (const entity of this.entities.values()) {
       entity.vertexBuffer.destroy();
       entity.indexBuffer.destroy();
-      entity.uniformBuffer.destroy();
+      entity.uniformBuffer?.destroy();
     }
     this.entities.clear();
   }
@@ -397,21 +411,19 @@ export class Scene {
       if (this.frustumCullingEnabled) {
         const isInstanced = !!(entity.instanceBuffer && (entity.instanceCount ?? 0) > 0);
         if (isInstanced && entity.instanceWorldSphere && entity.instanceWorldAabb) {
-          // For instanced draws, use precomputed WORLD-space aggregate bounds
-          const sphereOk = sphereIntersectsFrustum(entity.instanceWorldSphere.center, entity.instanceWorldSphere.radius, this.frustumPlanes);
+          const sphereOk = sphereIntersectsFrustumExt(entity.instanceWorldSphere.center, entity.instanceWorldSphere.radius, this.frustumPlanes as any);
           if (sphereOk) {
-            entity.visible = aabbIntersectsFrustum(entity.instanceWorldAabb.min, entity.instanceWorldAabb.max, this.frustumPlanes);
+            entity.visible = aabbIntersectsFrustum(entity.instanceWorldAabb.min, entity.instanceWorldAabb.max, this.frustumPlanes as any);
           } else {
             entity.visible = false;
           }
         } else {
-          // Non-instanced: transform model-space bounds into world-space using entity transform
           const modelMatrix = composeModelMatrix(entity.descriptor.transform);
-          const [worldCenter, worldRadius] = transformSphere(modelMatrix, entity.objectSphere.center, entity.objectSphere.radius);
-          const sphereOk = sphereIntersectsFrustum(worldCenter, worldRadius, this.frustumPlanes);
+          const [worldCenter, worldRadius] = transformSphereExt(modelMatrix, entity.objectSphere.center, entity.objectSphere.radius);
+          const sphereOk = sphereIntersectsFrustumExt(worldCenter, worldRadius, this.frustumPlanes as any);
           if (sphereOk) {
-            const [worldMin, worldMax] = transformAabb(modelMatrix, entity.objectAabb.min, entity.objectAabb.max);
-            entity.visible = aabbIntersectsFrustum(worldMin, worldMax, this.frustumPlanes);
+            const [worldMin, worldMax] = transformAabbExt(modelMatrix, entity.objectAabb.min, entity.objectAabb.max);
+            entity.visible = aabbIntersectsFrustum(worldMin, worldMax, this.frustumPlanes as any);
           } else {
             entity.visible = false;
           }
@@ -421,7 +433,7 @@ export class Scene {
       }
       if (entity.visible) {
         this.cullVisible += 1;
-        writeUniformData(entity, queue);
+        writeEntityUniforms(this.context, entity as any, queue, resolveMaterial as any);
       } else {
         this.cullCulled += 1;
       }
@@ -544,18 +556,19 @@ export class Scene {
     }
     indexBuffer.unmap();
 
-    const uniformBuffer = this.context.device.createBuffer({
-      size: UNIFORM_BUFFER_SIZE,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    // Prefer shared ring buffer if provided by Engine via context
+    const allocator = this.context.objectUniformAllocator;
+    const usingRing = !!allocator;
+    const uniformBuffer = usingRing ? undefined : this.context.device.createBuffer({ size: UNIFORM_BUFFER_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const uniformOffsetBytes = usingRing ? allocator!.getOffsetBytes(allocator!.allocateSlot()) : 0;
+    const ringBuffer = usingRing ? allocator!.getBuffer() : (uniformBuffer as GPUBuffer);
 
     const bindGroup = this.context.device.createBindGroup({
       layout: this.context.bindGroupLayout,
       entries: [
-        {
-          binding: 0,
-          resource: { buffer: uniformBuffer },
-        },
+        usingRing
+          ? { binding: 0, resource: { buffer: ringBuffer, offset: uniformOffsetBytes, size: UNIFORM_BUFFER_SIZE } }
+          : { binding: 0, resource: { buffer: ringBuffer } },
       ],
     });
 
@@ -565,7 +578,8 @@ export class Scene {
       indexBuffer,
       indexFormat: geometry.indexFormat,
       indexCount: geometry.indices.length,
-      uniformBuffer,
+      uniformBuffer: uniformBuffer as GPUBuffer,
+      uniformOffsetBytes: usingRing ? uniformOffsetBytes : undefined,
       bindGroup,
       compiledScript: compileScript(descriptor.script),
       objectAabb,
@@ -637,9 +651,9 @@ export class Scene {
   removeEntity(entityId: string): void {
     const entity = this.entities.get(entityId);
     if (!entity) return;
-    entity.vertexBuffer.destroy();
-    entity.indexBuffer.destroy();
-    entity.uniformBuffer.destroy();
+      entity.vertexBuffer.destroy();
+      entity.indexBuffer.destroy();
+      try { entity.uniformBuffer?.destroy(); } catch {}
     if (entity.instanceBuffer) entity.instanceBuffer.destroy();
     this.entities.delete(entityId);
   }

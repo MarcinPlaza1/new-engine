@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   selectActiveScene,
   selectSelectedEntity,
+  selectEntityById,
+  selectSceneById,
+  selectActiveSceneEntities,
   useEditorStore,
   type Euler,
   type SceneEntity,
@@ -44,39 +47,14 @@ const baseData = {
   selectedEntityId: initialState.selectedEntityId,
   isPlaying: initialState.isPlaying,
 };
-const storeActions = (({
-  setActiveScene,
-  selectEntity,
-  updateEntityTransform,
-  updateEntityMaterial,
-  setEntityPrimitive,
-  setEntityMesh,
-  updateEntityScript,
-  setScenes,
-  togglePlay,
-}) => ({
-  setActiveScene,
-  selectEntity,
-  updateEntityTransform,
-  updateEntityMaterial,
-  setEntityPrimitive,
-  setEntityMesh,
-  updateEntityScript,
-  setScenes,
-  togglePlay,
-}))(initialState);
-
 const resetStore = () => {
-  useEditorStore.setState(
-    {
-      ...storeActions,
-      scenes: cloneScenes(baseData.scenes),
-      activeSceneId: baseData.activeSceneId,
-      selectedEntityId: baseData.selectedEntityId,
-      isPlaying: baseData.isPlaying,
-    },
-    true
-  );
+  // Preserve existing action functions; reset only data fields
+  useEditorStore.setState({
+    scenes: cloneScenes(baseData.scenes),
+    activeSceneId: baseData.activeSceneId,
+    selectedEntityId: baseData.selectedEntityId,
+    isPlaying: baseData.isPlaying,
+  });
 };
 
 beforeEach(() => {
@@ -233,5 +211,139 @@ describe("useEditorStore", () => {
 
     togglePlay();
     expect(useEditorStore.getState().isPlaying).toBe(false);
+  });
+
+  it("adds and removes entities in the active scene", () => {
+    const state = useEditorStore.getState();
+    const active = selectActiveScene(state);
+    expect(active).not.toBeNull();
+    const sceneId = active?.id as string;
+    const initialCount = active?.entities.length ?? 0;
+
+    const newEntity: SceneEntity = {
+      id: "unit-test-cube",
+      name: "Unit Cube",
+      primitive: "cube",
+      transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+      script: "export function onUpdate() {}",
+    } as SceneEntity;
+
+    state.addEntity(sceneId, newEntity);
+    const afterAdd = selectActiveScene(useEditorStore.getState());
+    expect(afterAdd?.entities.some((e) => e.id === "unit-test-cube")).toBe(true);
+    expect(afterAdd?.entities.length).toBe(initialCount + 1);
+
+    state.removeEntity(sceneId, "unit-test-cube");
+    const afterRemove = selectActiveScene(useEditorStore.getState());
+    expect(afterRemove?.entities.some((e) => e.id === "unit-test-cube")).toBe(false);
+    expect(afterRemove?.entities.length).toBe(initialCount);
+  });
+
+  it("adds and removes scenes and updates active/selected accordingly", () => {
+    const store = useEditorStore.getState();
+    const initialCount = store.scenes.length;
+    const newScene: SceneState = {
+      id: "scene-extra",
+      name: "Extra",
+      assetBaseUrl: "/assets",
+      entities: [
+        {
+          id: "extra-entity",
+          name: "Extra Entity",
+          primitive: "cube",
+          transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          script: "",
+        },
+      ],
+    };
+    store.addScene(newScene);
+    expect(useEditorStore.getState().scenes.length).toBe(initialCount + 1);
+    // active remains unchanged because it was already set
+    expect(useEditorStore.getState().activeSceneId).toBe(baseData.activeSceneId);
+
+    // Remove the active scene; should move to the first remaining or null
+    const toRemove = useEditorStore.getState().activeSceneId!;
+    useEditorStore.getState().removeScene(toRemove);
+    const afterRemove = useEditorStore.getState();
+    if (initialCount + 1 - 1 > 0) {
+      expect(afterRemove.activeSceneId).toBe(afterRemove.scenes[0].id);
+      expect(afterRemove.selectedEntityId).toBe(afterRemove.scenes[0].entities[0]?.id ?? null);
+    } else {
+      expect(afterRemove.activeSceneId).toBeNull();
+      expect(afterRemove.selectedEntityId).toBeNull();
+    }
+  });
+
+  it("renames scene and sets asset base URL (including clearing)", () => {
+    const store = useEditorStore.getState();
+    const scene = store.scenes[0];
+    store.renameScene(scene.id, "Renamed Scene");
+    expect(useEditorStore.getState().scenes[0].name).toBe("Renamed Scene");
+    store.setSceneAssetBaseUrl(scene.id, "/new-assets");
+    expect(useEditorStore.getState().scenes[0].assetBaseUrl).toBe("/new-assets");
+    store.setSceneAssetBaseUrl(scene.id, undefined);
+    expect(useEditorStore.getState().scenes[0].assetBaseUrl).toBeUndefined();
+  });
+
+  it("adds, duplicates, renames, reorders and removes entities", () => {
+    const s = useEditorStore.getState();
+    const sceneId = s.activeSceneId!;
+    const baseEntity = cloneEntity(s.scenes.find((x) => x.id === sceneId)!.entities[0]);
+    const newEntity = { ...baseEntity, id: "new-entity", name: "New Entity" };
+    s.addEntity(sceneId, newEntity);
+    let scene = useEditorStore.getState().scenes.find((x) => x.id === sceneId)!;
+    expect(scene.entities.some((e) => e.id === "new-entity")).toBe(true);
+
+    s.duplicateEntity(sceneId, "new-entity");
+    scene = useEditorStore.getState().scenes.find((x) => x.id === sceneId)!;
+    const dup = scene.entities.find((e) => e.id.startsWith("new-entity-copy"));
+    expect(dup?.name.endsWith("(Copy)")).toBe(true);
+
+    s.renameEntity(sceneId, "new-entity", "Renamed Entity");
+    scene = useEditorStore.getState().scenes.find((x) => x.id === sceneId)!;
+    expect(scene.entities.find((e) => e.id === "new-entity")?.name).toBe("Renamed Entity");
+
+    // Move renamed entity to index 0
+    s.reorderEntity(sceneId, "new-entity", 0);
+    scene = useEditorStore.getState().scenes.find((x) => x.id === sceneId)!;
+    expect(scene.entities[0].id).toBe("new-entity");
+
+    // Remove selected entity and ensure selection updates
+    useEditorStore.getState().selectEntity("new-entity");
+    s.removeEntity(sceneId, "new-entity");
+    const next = useEditorStore.getState();
+    const stillExists = next.scenes.find((x) => x.id === sceneId)!.entities.some((e) => e.id === "new-entity");
+    expect(stillExists).toBe(false);
+    // After removal selection should point to first entity or null
+    const firstId = next.scenes.find((x) => x.id === sceneId)!.entities[0]?.id ?? null;
+    expect(next.selectedEntityId).toBe(firstId);
+  });
+
+  it("updates entity physics and can clear it", () => {
+    const store = useEditorStore.getState();
+    const sceneId = store.activeSceneId!;
+    const entityId = store.scenes.find((s) => s.id === sceneId)!.entities[0].id;
+    store.updateEntityPhysics(sceneId, entityId, {
+      body: "dynamic",
+      collider: { kind: "box", halfExtents: [0.5, 0.5, 0.5], friction: 0.8 },
+      groups: { membership: 0xffff, mask: 0xffff },
+      material: { friction: 0.6, restitution: 0.1 },
+    } as any);
+    let entity = useEditorStore.getState().scenes.find((s) => s.id === sceneId)!.entities.find((e) => e.id === entityId)!;
+    expect(entity.physics?.body).toBe("dynamic");
+    store.updateEntityPhysics(sceneId, entityId, null);
+    entity = useEditorStore.getState().scenes.find((s) => s.id === sceneId)!.entities.find((e) => e.id === entityId)!;
+    expect(entity.physics).toBeUndefined();
+  });
+
+  it("provides selectors for scenes and entities", () => {
+    const state = useEditorStore.getState();
+    const active = selectActiveScene(state);
+    expect(active).not.toBeNull();
+    if (!active) return;
+    const entity = active.entities[0];
+    expect(selectSceneById(state, active.id)?.id).toBe(active.id);
+    expect(selectEntityById(state, entity.id)?.id).toBe(entity.id);
+    expect(selectActiveSceneEntities(state).length).toBe(active.entities.length);
   });
 });

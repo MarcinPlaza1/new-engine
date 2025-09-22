@@ -1,121 +1,97 @@
 // A Web Worker that batches micro meshing jobs using @ugc/voxels greedyMeshMicro
-import { greedyMeshMicro } from "@ugc/voxels";
+import { mesh as meshUnified } from "@ugc/voxels";
+// meshoptimizer is very small and ESM-compatible; loaded in worker context
+let meshopt: any | null = null;
+async function getMeshopt() {
+  if (meshopt) return meshopt;
+  try {
+    // @ts-ignore
+    meshopt = await import("meshoptimizer");
+  } catch {
+    meshopt = null;
+  }
+  return meshopt;
+}
+let wasm: any | null = null;
+async function getWasm() {
+  if (wasm) return wasm;
+  try {
+    // @ts-ignore
+    wasm = await import("@ugc/wasm");
+  } catch {
+    wasm = null;
+  }
+  return wasm;
+}
 
 // Keep in sync with engine's MICRO_RES
 const MICRO_RES = 8;
 
-type Job = {
-  block: [number, number, number];
-  materials: Uint16Array; // length 512
-  neighbors: { nx: Uint16Array; px: Uint16Array; ny: Uint16Array; py: Uint16Array; nz: Uint16Array; pz: Uint16Array };
-};
+type Job =
+  | ({ type?: "micro" } & {
+      block: [number, number, number];
+      materials: Uint16Array; // length 512
+      neighbors: { nx: Uint16Array; px: Uint16Array; ny: Uint16Array; py: Uint16Array; nz: Uint16Array; pz: Uint16Array };
+    })
+  | ({ type: "coarse" } & {
+      block: [number, number, number];
+      coarse: { size: number; blocks: Array<{ kind: "air" } | { kind: "solid"; materialId: number } | { kind: "micro"; uniformMaterialId?: number }> };
+    });
 
-function microIndex(x: number, y: number, z: number) {
-  return x + y * MICRO_RES + z * MICRO_RES * MICRO_RES;
-}
-
-function buildGeometryFromQuads(quads: any[]) {
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
-  let baseIndex = 0;
-  for (const q of quads) {
-    const normal = [0, 0, 0] as [number, number, number];
-    normal[q.axis] = q.flip ? 1 : -1;
-    const plane = q.d / MICRO_RES - 0.5;
-    const u0 = q.x0 / MICRO_RES, v0 = q.y0 / MICRO_RES;
-    const u1 = q.x1 / MICRO_RES, v1 = q.y1 / MICRO_RES;
-    const corners: Array<[number, number]> = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-    const verts: Array<[number, number, number]> = [];
-    for (const [u, v] of corners) {
-      const p: [number, number, number] = [0, 0, 0];
-      if (q.axis === 0) { p[0] = plane; p[1] = u - 0.5; p[2] = v - 0.5; }
-      else if (q.axis === 1) { p[1] = plane; p[0] = u - 0.5; p[2] = v - 0.5; }
-      else { p[2] = plane; p[0] = u - 0.5; p[1] = v - 0.5; }
-      verts.push(p);
-    }
-    for (const p of verts) { positions.push(p[0], p[1], p[2]); normals.push(normal[0], normal[1], normal[2]); }
-    const ao = (q.ao ?? [1,1,1,1]) as [number, number, number, number];
-    uvs.push(0, ao[0], 1, ao[1], 1, ao[2], 0, ao[3]);
-    if (q.flip) indices.push(baseIndex + 0, baseIndex + 1, baseIndex + 2, baseIndex + 0, baseIndex + 2, baseIndex + 3);
-    else indices.push(baseIndex + 0, baseIndex + 2, baseIndex + 1, baseIndex + 0, baseIndex + 3, baseIndex + 2);
-    baseIndex += 4;
+async function processJob(job: Job, optimize: boolean) {
+  const w = await getWasm();
+  if (w?.mesh_micro_geometry && (!('type' in job) || job.type !== 'coarse')) {
+    const geo = w.mesh_micro_geometry(
+      job.materials,
+      job.neighbors.nx,
+      job.neighbors.px,
+      job.neighbors.ny,
+      job.neighbors.py,
+      job.neighbors.nz,
+      job.neighbors.pz,
+      MICRO_RES,
+    );
+    return {
+      positions: new Float32Array(geo.positions()),
+      normals: new Float32Array(geo.normals()),
+      uvs: new Float32Array(geo.uvs()),
+      indices: new Uint16Array(geo.indices()),
+    } as const;
   }
-  // Smooth normals across coincident vertices to reduce seams
-  {
-    const vertexCount = positions.length / 3;
-    const sums = new Map<string, [number, number, number, number]>();
-    for (let vi = 0; vi < vertexCount; vi++) {
-      const px = positions[vi * 3 + 0];
-      const py = positions[vi * 3 + 1];
-      const pz = positions[vi * 3 + 2];
-      const key = `${px},${py},${pz}`;
-      const nx = normals[vi * 3 + 0];
-      const ny = normals[vi * 3 + 1];
-      const nz = normals[vi * 3 + 2];
-      const prev = sums.get(key);
-      if (prev) { prev[0] += nx; prev[1] += ny; prev[2] += nz; prev[3] += 1; }
-      else { sums.set(key, [nx, ny, nz, 1]); }
-    }
-    for (let vi = 0; vi < vertexCount; vi++) {
-      const px = positions[vi * 3 + 0];
-      const py = positions[vi * 3 + 1];
-      const pz = positions[vi * 3 + 2];
-      const key = `${px},${py},${pz}`;
-      const s = sums.get(key)!;
-      let sx = s[0], sy = s[1], sz = s[2];
-      const len = Math.hypot(sx, sy, sz) || 1;
-      normals[vi * 3 + 0] = sx / len;
-      normals[vi * 3 + 1] = sy / len;
-      normals[vi * 3 + 2] = sz / len;
-    }
+  const out = ((job as any).type === 'coarse')
+    ? meshUnified((job as any).coarse, 'coarse')
+    : meshUnified({ materials: (job as any).materials, neighbors: (job as any).neighbors }, 'micro');
+  if (!optimize) return out;
+  const mo = await getMeshopt();
+  if (!mo) return out;
+  // Optimize vertex cache and compress index type if possible
+  try {
+    const indexCount = out.indices.length;
+    const indexArray = (out.indices instanceof Uint32Array) ? new Uint32Array(out.indices) : new Uint16Array(out.indices);
+    const vertexCount = out.positions.length / 3;
+    // Build a trivial remap (meshoptimizer expects raw triangle list indices)
+    mo.optimizeVertexCache(indexArray, indexArray, vertexCount);
+    // Optionally overdraw could be applied with positions as proxy triangle centroids
+    // mo.optimizeOverdraw(indexArray, indexArray, out.positions, vertexCount, 12, 1.05);
+    // Compact indices to 16-bit if possible
+    const maxIndex = (() => { let m = 0; for (let i = 0; i < indexArray.length; i++) m = Math.max(m, indexArray[i]); return m; })();
+    const compacted = maxIndex < 65535 ? new Uint16Array(indexArray) : indexArray;
+    return { ...out, indices: compacted } as typeof out;
+  } catch {
+    return out;
   }
-  return {
-    positions: new Float32Array(positions),
-    normals: new Float32Array(normals),
-    uvs: new Float32Array(uvs),
-    indices: new Uint16Array(indices),
-  } as const;
 }
 
-function processJob(job: Job) {
-  const sampler = {
-    isFilled: (x: number, y: number, z: number) => job.materials[microIndex(x, y, z)] !== 0,
-    materialOf: (x: number, y: number, z: number) => job.materials[microIndex(x, y, z)] ?? 0,
-  } as const;
-  const neighbors = {
-    isNeighborFilled: (x: number, y: number, z: number) => {
-      if (x < 0) return job.neighbors.nx[y * MICRO_RES + z] !== 0;
-      if (x >= MICRO_RES) return job.neighbors.px[y * MICRO_RES + z] !== 0;
-      if (y < 0) return job.neighbors.ny[x * MICRO_RES + z] !== 0;
-      if (y >= MICRO_RES) return job.neighbors.py[x * MICRO_RES + z] !== 0;
-      if (z < 0) return job.neighbors.nz[x * MICRO_RES + y] !== 0;
-      if (z >= MICRO_RES) return job.neighbors.pz[x * MICRO_RES + y] !== 0;
-      return false;
-    },
-    neighborMaterialOf: (x: number, y: number, z: number) => {
-      if (x < 0) return job.neighbors.nx[y * MICRO_RES + z] ?? 0;
-      if (x >= MICRO_RES) return job.neighbors.px[y * MICRO_RES + z] ?? 0;
-      if (y < 0) return job.neighbors.ny[x * MICRO_RES + z] ?? 0;
-      if (y >= MICRO_RES) return job.neighbors.py[x * MICRO_RES + z] ?? 0;
-      if (z < 0) return job.neighbors.nz[x * MICRO_RES + y] ?? 0;
-      if (z >= MICRO_RES) return job.neighbors.pz[x * MICRO_RES + y] ?? 0;
-      return 0;
-    },
-  } as const;
-  const quads = greedyMeshMicro(sampler, neighbors);
-  return buildGeometryFromQuads(quads);
-}
-
-self.addEventListener("message", (e: MessageEvent) => {
+self.addEventListener("message", async (e: MessageEvent) => {
   const data = e.data as any;
   if (!data || data.type !== "meshBatch") return;
   const jobs = data.jobs as Job[];
-  const results = jobs.map(job => {
-    const geo = processJob(job);
-    return { block: job.block, ...geo };
-  });
+  const optimize = !!data.options?.optimize;
+  const results = [] as any[];
+  for (const job of jobs) {
+    const geo = await processJob(job, optimize);
+    results.push({ block: job.block, ...geo });
+  }
   // Transfer typed array buffers back to main thread
   const transfers: ArrayBuffer[] = [];
   for (const r of results) {

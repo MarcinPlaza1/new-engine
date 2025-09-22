@@ -8,6 +8,12 @@ export type MicroJob = {
   neighbors: MicroNeighborPlanes;
 };
 
+export type CoarseJob = {
+  type: "coarse";
+  block: [number, number, number];
+  coarse: { size: number; kinds: Uint8Array; materials: Uint16Array };
+};
+
 export type MicroResult = {
   block: [number, number, number];
   positions: Float32Array;
@@ -19,12 +25,13 @@ export type MicroResult = {
 export class MicroWorkerManager {
   private worker: Worker | null = null;
   private useWorker = false;
-  private queue: MicroJob[] = [];
+  private queue: Array<MicroJob | CoarseJob> = [];
   private scheduled = false;
   private busy = false;
   private onResults: (results: MicroResult[]) => void;
   private onUploadMeasured?: (uploadMs: number) => void;
   private messageHandler?: (e: MessageEvent) => void;
+  private optimize: boolean = false;
 
   constructor(params: {
     onResults: (results: MicroResult[]) => void;
@@ -34,13 +41,14 @@ export class MicroWorkerManager {
     this.onUploadMeasured = params.onUploadMeasured;
   }
 
-  setup(customWorker: Worker | null) {
+  setup(customWorker: Worker | null, options?: { optimize?: boolean }) {
     try {
       this.worker = customWorker ?? new Worker(new URL("../workers/micro-mesh.worker.ts", import.meta.url), { type: "module" });
     } catch {
       this.worker = customWorker ?? null;
     }
     if (!this.worker) return;
+    this.optimize = !!options?.optimize;
     const onMessage = (e: MessageEvent) => {
       const data = e.data as any;
       if (!data || data.type !== "meshBatchResult") return;
@@ -75,7 +83,7 @@ export class MicroWorkerManager {
   isBusy(): boolean { return this.busy; }
   getQueueLength(): number { return this.queue.length; }
 
-  enqueue(job: MicroJob) {
+  enqueue(job: MicroJob | CoarseJob) {
     if (!this.isEnabled()) return;
     this.queue.push(job);
     if (!this.scheduled) {
@@ -93,18 +101,25 @@ export class MicroWorkerManager {
     const jobs = this.queue.splice(0, this.queue.length);
     const transferables: Array<Transferable> = [];
     const payloadJobs = jobs.map(j => {
-      transferables.push(
-        j.materials.buffer as ArrayBuffer,
-        j.neighbors.nx.buffer as ArrayBuffer,
-        j.neighbors.px.buffer as ArrayBuffer,
-        j.neighbors.ny.buffer as ArrayBuffer,
-        j.neighbors.py.buffer as ArrayBuffer,
-        j.neighbors.nz.buffer as ArrayBuffer,
-        j.neighbors.pz.buffer as ArrayBuffer,
-      );
-      return { block: j.block, materials: j.materials, neighbors: j.neighbors };
+      if ((j as any).type === "coarse") {
+        const c = j as CoarseJob;
+        transferables.push(c.coarse.kinds.buffer as ArrayBuffer, c.coarse.materials.buffer as ArrayBuffer);
+        return c;
+      } else {
+        const m = (j as MicroJob);
+        transferables.push(
+          m.materials.buffer as ArrayBuffer,
+          m.neighbors.nx.buffer as ArrayBuffer,
+          m.neighbors.px.buffer as ArrayBuffer,
+          m.neighbors.ny.buffer as ArrayBuffer,
+          m.neighbors.py.buffer as ArrayBuffer,
+          m.neighbors.nz.buffer as ArrayBuffer,
+          m.neighbors.pz.buffer as ArrayBuffer,
+        );
+        return { block: m.block, materials: m.materials, neighbors: m.neighbors };
+      }
     });
-    this.worker.postMessage({ type: "meshBatch", jobs: payloadJobs }, transferables);
+    this.worker.postMessage({ type: "meshBatch", jobs: payloadJobs, options: { optimize: this.optimize } }, transferables);
   }
 
   async awaitIdle(pollMs = 10): Promise<void> {

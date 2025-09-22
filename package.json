@@ -11,6 +11,7 @@
     "dev:editor": "npm --workspace @ugc/editor run dev",
     "dev:api": "npm --workspace @ugc/api run start:dev",
     "dev:runtime": "npm --workspace @ugc/runtime run dev",
+    "build:wasm": "npm run build:wasm -w @ugc/wasm || echo skipped",
     "build": "npm run build -w @ugc/editor && npm run build -w @ugc/runtime && npm run build -w @ugc/api",
     "lint": "npm run lint -w @ugc/editor && npm run lint -w @ugc/runtime && npm run lint -w @ugc/api",
     "test:api": "npm run test -w @ugc/api",

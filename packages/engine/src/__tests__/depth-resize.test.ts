@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-vi.mock("../shaders/basic.wgsl?raw", () => ({ default: "" }));
+vi.mock("../shaders/pbr.wgsl?raw", () => ({ default: "" }));
 import { Engine } from "../engine";
 
 (globalThis as any).GPUTextureUsage = { RENDER_ATTACHMENT: 1 };
@@ -50,18 +50,20 @@ describe("Depth texture recreation on resize", () => {
     engine.context = ctx;
     engine.format = "rgba8unorm";
     engine["sampleCount"] = 4;
-    // Initial depth
+    // Seed initial attachments so we can verify resize behavior
+    engine["recreateMsaaTargets"](canvas.width, canvas.height);
+    // Initial depth via resize is a no-op when size is unchanged
     engine["handleResize"]();
-    const first = device.textures.at(-1) as FakeTexture | undefined;
-    expect(first).toBeTruthy();
+    const before = [...device.textures];
+    expect(before.length).toBeGreaterThan(0);
 
-    // Change canvas size
-    canvas.clientWidth = 200; canvas.clientHeight = 100; canvas.width = 200; canvas.height = 100;
+    // Change layout size (client dims). handleResize should update canvas width/height internally
+    canvas.clientWidth = 200; canvas.clientHeight = 100;
     engine["handleResize"]();
 
-    // The previous depth should be destroyed and a new one created
-    expect(device.textures.length).toBeGreaterThan(1);
-    expect(first?.destroyed).toBe(true);
+    // The previous attachments should be destroyed and new ones created
+    expect(device.textures.length).toBeGreaterThan(before.length);
+    expect(before.some(t => (t as any).destroyed === true)).toBe(true);
   });
 });
 

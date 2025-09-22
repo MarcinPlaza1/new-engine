@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Engine, type BlockAccessor, OrbitController } from "@ugc/engine";
-import { generateHeightmapChunk, resolveMicro as voxResolveMicro, defaultHeightFn, type Chunk } from "@ugc/voxels";
+import { resolveMicro as voxResolveMicro, ensureMicro as voxEnsureMicro, defaultHeightFn, type Chunk } from "@ugc/voxels";
 import type { SceneDescriptor, EngineMetrics } from "@ugc/types";
+import { MICRO_RES } from "@ugc/types";
 import { useEditorStore } from "@ugc/state";
 
 export interface ViewportProps {
@@ -24,9 +25,12 @@ export function Viewport({ scene }: ViewportProps) {
   const [microMode, setMicroMode] = useState(false);
   const [showScene, setShowScene] = useState(false);
   const [hoverMicroCell, setHoverMicroCell] = useState<number | null>(null);
+  const [brushMaterialId, setBrushMaterialId] = useState<number>(1);
   const [gridOn, setGridOn] = useState(true);
+  const [engineReady, setEngineReady] = useState(false);
   const lastMicroBlockRef = useRef<[number, number, number] | null>(null);
   const microBlocksRef = useRef<Array<[number, number, number]>>([]);
+  const aabbAnchorRef = useRef<{ block: [number, number, number]; face: "px"|"nx"|"py"|"ny"|"pz"|"nz" } | null>(null);
   // Terrain controls
   const [terrainBaseHeight, setTerrainBaseHeight] = useState(32 * 0.35);
   const [terrainAmplitude, setTerrainAmplitude] = useState(32 * 0.18);
@@ -43,13 +47,67 @@ export function Viewport({ scene }: ViewportProps) {
   const [microCellThickness, setMicroCellThickness] = useState(1.02);
   const [gridHex, setGridHex] = useState(() => rgbFloatsToHex(defaultGridColor[0], defaultGridColor[1], defaultGridColor[2]));
   const [gridAlpha, setGridAlpha] = useState(defaultGridColor[3]);
+  const [terrainMetallic, setTerrainMetallic] = useState(0.15);
+  const [terrainRoughness, setTerrainRoughness] = useState(0.5);
   const [stressRunning, setStressRunning] = useState(false);
   const [stressResult, setStressResult] = useState<{ beforeFps: number; afterFps: number; buildMs?: number; uploadMs?: number } | null>(null);
   const showDebugUi = useEditorStore((state) => state.showDebugUi);
 
+  // Performance refs/state
+  const showDebugUiRef = useRef(showDebugUi);
+  useEffect(() => { showDebugUiRef.current = showDebugUi; }, [showDebugUi]);
+  const microModeRef = useRef(microMode);
+  useEffect(() => { microModeRef.current = microMode; }, [microMode]);
+  const metricsRefLive = useRef<EngineMetrics | null>(null);
+  const hoverBlockPendingRef = useRef<[number, number, number] | null>(null);
+  const hoverMicroCellPendingRef = useRef<number | null>(null);
+  const hoverBlockLastRef = useRef<[number, number, number] | null>(null);
+  const hoverMicroCellLastRef = useRef<number | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
+
+  // Publish throttled UI state (metrics + hover) ~10 Hz
   useEffect(() => {
+    const intervalMs = 100; // 10 Hz
+    let lastPublishedBlock: [number, number, number] | null = null;
+    let lastPublishedCell: number | null = null;
+    const id = window.setInterval(() => {
+      // Metrics: only publish when debug UI is visible
+      if (showDebugUiRef.current) {
+        const m = metricsRefLive.current;
+        if (m) setMetrics(m);
+      }
+      // Hover block
+      const nextBlock = hoverBlockPendingRef.current;
+      if (nextBlock !== lastPublishedBlock) {
+        lastPublishedBlock = nextBlock as any;
+        setHoverBlock(nextBlock as any);
+      }
+      // Hover micro cell
+      const nextCell = hoverMicroCellPendingRef.current;
+      if (nextCell !== lastPublishedCell) {
+        lastPublishedCell = nextCell as any;
+        setHoverMicroCell(nextCell as any);
+      }
+    }, intervalMs);
+    return () => { clearInterval(id); };
+  }, []);
+
+  // Debounced terrain params
+  const [debBase, setDebBase] = useState(terrainBaseHeight);
+  const [debAmp, setDebAmp] = useState(terrainAmplitude);
+  const [debFreq, setDebFreq] = useState(terrainFrequency);
+  useEffect(() => { const t = setTimeout(() => setDebBase(terrainBaseHeight), 150); return () => clearTimeout(t); }, [terrainBaseHeight]);
+  useEffect(() => { const t = setTimeout(() => setDebAmp(terrainAmplitude), 150); return () => clearTimeout(t); }, [terrainAmplitude]);
+  useEffect(() => { const t = setTimeout(() => setDebFreq(terrainFrequency), 150); return () => clearTimeout(t); }, [terrainFrequency]);
+
+  useEffect(() => {
+    if (engineRef.current) {
+      return;
+    }
+    const mountedRef = { current: true };
     const canvas = canvasRef.current;
-    if (!canvas || engineRef.current) {
+    if (!canvas) {
       return;
     }
 
@@ -80,7 +138,9 @@ export function Viewport({ scene }: ViewportProps) {
             },
             onFrame: (dt?: number) => {
               const m = engineRef.current?.getMetrics();
-              if (m) setMetrics(m);
+              if (m) {
+                metricsRefLive.current = m;
+              }
               const ctrl = orbitRef.current;
               if (!ctrl || typeof dt !== "number") return;
               const k = keysRef.current;
@@ -90,8 +150,7 @@ export function Viewport({ scene }: ViewportProps) {
               if (k["KeyD"]) r += 1;
               if (k["KeyA"]) r -= 1;
               if (k["Space"]) u += 1;
-              if (k["ShiftLeft"]) u -= 1;
-              if (k["ShiftRight"]) u -= 1;
+              if (k["ShiftLeft"] || k["ShiftRight"]) u -= 1;
               if (f !== 0 || r !== 0 || u !== 0) {
                 const len = Math.hypot(f, r, u) || 1;
                 const nf = f / len, nr = r / len, nu = u / len;
@@ -101,7 +160,7 @@ export function Viewport({ scene }: ViewportProps) {
             }
           },
         });
-        if (cancelled) {
+        if (!mountedRef.current || cancelled) {
           engine.stop();
           return;
         }
@@ -121,29 +180,31 @@ export function Viewport({ scene }: ViewportProps) {
           engine.setStyleRim([0.75, 0.85, 1.0], 0.5, 0.65);
           engine.setStyleToonSteps(6);
         } catch {}
-        try {
-          setAssetErrors([]);
-          if (showScene && scene) {
-            await engine.loadScene(scene);
-          } else {
-            const empty: SceneDescriptor = { id: "empty", name: "Empty", entities: [] };
-            await engine.loadScene(empty);
-          }
-        } catch (err) {
-          if (!cancelled) {
-            console.error("Failed to load scene", err);
-            setError(err instanceof Error ? err.message : "Scene load error");
-          }
-        }
+        // Defer scene loading to the dedicated effect to avoid duplicate loads
+        setAssetErrors([]);
         if (cancelled) {
           engine.stop();
           engineRef.current = null;
           return;
         }
-        // World adapter: generate a 32^3 terrain chunk with micro-detailed surface
+        // World adapter: generate a 32^3 terrain chunk with micro-detailed surface (offloaded to worker)
         const size = 32;
-        const chunk = generateHeightmapChunk({ size, baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
-        worldRef.current = chunk;
+        const { default: ChunkWorker } = await import("../workers/chunk-gen.worker?worker&inline" as any);
+        const worker: Worker = new (ChunkWorker as any)();
+        const reqId = Math.random().toString(36).slice(2);
+        const chunkBytes: Uint8Array = await new Promise((resolve, reject) => {
+          const onMsg = (ev: MessageEvent) => {
+            const msg = ev.data as any;
+            if (msg?.id !== reqId) return;
+            if (msg?.type === "chunkReady") { worker.removeEventListener("message", onMsg); resolve(msg.bytes as Uint8Array); worker.terminate(); }
+            else if (msg?.type === "chunkError") { worker.removeEventListener("message", onMsg); reject(new Error(msg.error || "chunkError")); worker.terminate(); }
+          };
+          worker.addEventListener("message", onMsg);
+          worker.postMessage({ type: "genHeightmapChunk", id: reqId, params: { size, baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency } });
+        });
+        const { decodeChunk } = await import("@ugc/voxels");
+        const chunk = decodeChunk(chunkBytes);
+        worldRef.current = chunk as any;
         // Accessors wired into Engine
         const accessor: BlockAccessor = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= chunk.size || y >= chunk.size || z >= chunk.size)
           ? ({ kind: "air" } as any)
@@ -185,6 +246,7 @@ export function Viewport({ scene }: ViewportProps) {
         } catch {}
         engine.setPlaybackActive(isPlaying);
         engine.start();
+        setEngineReady(true);
       } catch (err) {
         if (!cancelled) {
           console.error("Failed to initialize engine", err);
@@ -194,6 +256,7 @@ export function Viewport({ scene }: ViewportProps) {
     })();
 
     return () => {
+      mountedRef.current = false;
       cancelled = true;
       engineRef.current?.stop();
       engineRef.current = null;
@@ -228,14 +291,14 @@ export function Viewport({ scene }: ViewportProps) {
   }, []);
 
   useEffect(() => {
+    // Load or clear scene when engine is ready and scene/showScene changes
+    if (!engineReady) return;
     const engine = engineRef.current;
-    if (!engine) {
-      return;
-    }
+    if (!engine) return;
     let cancelled = false;
     setError(null);
     setAssetErrors([]);
-    const run = async () => {
+    (async () => {
       try {
         if (showScene && scene) {
           await engine.loadScene(scene);
@@ -249,12 +312,9 @@ export function Viewport({ scene }: ViewportProps) {
           setError(err instanceof Error ? err.message : "Scene load error");
         }
       }
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [scene, showScene]);
+    })();
+    return () => { cancelled = true; };
+  }, [engineReady, scene, showScene]);
 
   useEffect(() => {
     engineRef.current?.setPlaybackActive(isPlaying);
@@ -263,39 +323,74 @@ export function Viewport({ scene }: ViewportProps) {
   // Mouse picking: left click selects block; in micro mode, toggles cell
   useEffect(() => {
     const canvas = canvasRef.current;
-    const engine = engineRef.current;
-    if (!canvas || !engine) return;
-    const ctrl = orbitRef.current;
+    if (!canvas) return;
     const handleClick = (e: MouseEvent) => {
+      // Debounce single-click so it doesn't fire when a double-click happens
+      if (singleClickTimerRef.current != null) {
+        clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      const rect = canvas.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      singleClickTimerRef.current = window.setTimeout(() => {
+        singleClickTimerRef.current = null;
+        const engine = engineRef.current;
+        if (!engine) return;
+        const pick = engine.pickFromNdc(x, y) as any;
+        if (!pick) {
+          engine.setSelectedBlock(null);
+          return;
+        }
+        engine.setSelectedBlock(pick.block);
+        if (microModeRef.current && worldRef.current && pick.type === "micro") {
+          const chunk = worldRef.current;
+          const block = pick.block as [number, number, number];
+          const b = chunk.blocks[block[0] + block[1] * chunk.size + block[2] * chunk.size * chunk.size] as any;
+          if (b.kind === "micro") {
+            const mc = voxResolveMicro(chunk, b.handle)!;
+            const current = mc.getMaterialAt(pick.cell);
+            if (current == null) mc.setCell(pick.cell, brushMaterialId); else mc.clearCell(pick.cell);
+            const allFilled = (mc as any).isUniform === true && (mc as any).getFilledCount && (mc as any).getFilledCount() === MICRO_RES * MICRO_RES * MICRO_RES;
+            const filledMat = (mc as any).getUniformMaterial?.() ?? null;
+            if (allFilled && filledMat != null) {
+              (chunk.blocks as any)[block[0] + block[1] * chunk.size + block[2] * chunk.size * chunk.size] = { kind: "solid", materialId: filledMat };
+              engine.removeMicroRenderable(block);
+              try { engine.rebuildCoarseFromChunk(chunk as any); } catch {}
+            } else {
+              engine.upsertMicroFromContainer(block, mc);
+            }
+          }
+        }
+      }, 250);
+    };
+    const handleMouseDown = (e: MouseEvent) => {
+      if (microModeRef.current || !e.shiftKey) return;
+      const engine = engineRef.current;
+      if (!engine) return;
       const rect = canvas.getBoundingClientRect();
       const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
       const pick = engine.pickFromNdc(x, y) as any;
-      if (!pick) {
-        engine.setSelectedBlock(null);
-        return;
-      }
-      engine.setSelectedBlock(pick.block);
-      if (microMode && worldRef.current && pick.type === "micro") {
-        const chunk = worldRef.current;
-        const block = pick.block as [number, number, number];
-        const b = chunk.blocks[block[0] + block[1] * chunk.size + block[2] * chunk.size * chunk.size] as any;
-        if (b.kind === "micro") {
-          const mc = voxResolveMicro(chunk, b.handle)!;
-          const current = mc.getMaterialAt(pick.cell);
-          if (current == null) mc.setCell(pick.cell, 2); else mc.clearCell(pick.cell);
-          const allFilled = (mc as any).isUniform === true && (mc as any).getFilledCount && (mc as any).getFilledCount() === 512;
-          const filledMat = (mc as any).getUniformMaterial?.() ?? null;
-          if (allFilled && filledMat != null) {
-            (chunk.blocks as any)[block[0] + block[1] * chunk.size + block[2] * chunk.size * chunk.size] = { kind: "solid", materialId: filledMat };
-            engine.removeMicroRenderable(block);
-          } else {
-            engine.upsertMicroFromContainer(block, mc);
-          }
-        }
+      if (pick?.type === "coarse") {
+        aabbAnchorRef.current = { block: pick.block as [number, number, number], face: pick.face };
+        engine.setOverlayAabb({ min: pick.block, max: pick.block });
       }
     };
+    const handleMouseUp = () => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      aabbAnchorRef.current = null;
+      engine.setOverlayAabb(null);
+    };
     const handleDblClick = (e: MouseEvent) => {
+      // Cancel pending single-click action
+      if (singleClickTimerRef.current != null) {
+        clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      const engine = engineRef.current;
+      if (!engine) return;
       const rect = canvas.getBoundingClientRect();
       const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
@@ -305,39 +400,71 @@ export function Viewport({ scene }: ViewportProps) {
       const tx = bx + 0.5;
       const ty = by + 0.5;
       const tz = bz + 0.5;
-      // Focus: set orbit target and gently approach
       engine.camera.target = new Float32Array([tx, ty, tz]) as any;
-      // Nudge distance closer but within limits
-      const controller = ctrl;
+      const controller = orbitRef.current;
       if (controller) {
         controller.setTarget(tx, ty, tz);
         controller.setDistance(Math.max(0.5, (controller as any).distance * 0.7));
       }
     };
     const handleMove = (e: MouseEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-      const pick = engine.pickFromNdc(x, y) as any;
-      if (pick?.type === "micro") {
-        setHoverMicroCell(pick.cell as number);
-        lastMicroBlockRef.current = pick.block as [number, number, number];
-        engine.setMicroOverlay(pick.block, pick.cell as number);
-      } else {
-        setHoverMicroCell(null);
-        engine.setMicroOverlay(null, null);
-      }
-      setHoverBlock(pick ? pick.block : null);
+      if (moveRafRef.current != null) return;
+      moveRafRef.current = requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const engine = engineRef.current;
+        if (!engine) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+        const pick = engine.pickFromNdc(x, y) as any;
+        // AABB selection preview when Shift is pressed in coarse mode
+        if (!microModeRef.current && aabbAnchorRef.current && pick?.type === "coarse") {
+          const anchor = aabbAnchorRef.current;
+          const end = computeExtrudeEnd(anchor, pick.block as [number, number, number]);
+          const [min, max] = rangeAlongNormal(anchor, end);
+          engine.setOverlayAabb({ min, max });
+        }
+        if (pick?.type === "micro") {
+          if (hoverMicroCellLastRef.current !== (pick.cell as number)) {
+            hoverMicroCellLastRef.current = pick.cell as number;
+            hoverMicroCellPendingRef.current = pick.cell as number;
+          }
+          const b = pick.block as [number, number, number];
+          const hb = hoverBlockLastRef.current;
+          if (!hb || hb[0] !== b[0] || hb[1] !== b[1] || hb[2] !== b[2]) {
+            hoverBlockLastRef.current = b;
+            hoverBlockPendingRef.current = b;
+          }
+          lastMicroBlockRef.current = b;
+          engine.setMicroOverlay(pick.block, pick.cell as number);
+        } else {
+          if (hoverMicroCellLastRef.current != null) {
+            hoverMicroCellLastRef.current = null;
+            hoverMicroCellPendingRef.current = null;
+          }
+          if (hoverBlockLastRef.current != null) {
+            hoverBlockLastRef.current = null;
+            hoverBlockPendingRef.current = null;
+          }
+          engine.setMicroOverlay(null, null);
+        }
+      });
     };
     canvas.addEventListener("click", handleClick);
+    canvas.addEventListener("mousedown", handleMouseDown);
+    window.addEventListener("mouseup", handleMouseUp);
     canvas.addEventListener("mousemove", handleMove);
     canvas.addEventListener("dblclick", handleDblClick);
     return () => {
       canvas.removeEventListener("click", handleClick);
+      canvas.removeEventListener("mousedown", handleMouseDown);
+      window.removeEventListener("mouseup", handleMouseUp);
       canvas.removeEventListener("mousemove", handleMove);
       canvas.removeEventListener("dblclick", handleDblClick);
+      if (moveRafRef.current != null) { cancelAnimationFrame(moveRafRef.current); moveRafRef.current = null; }
+      if (singleClickTimerRef.current != null) { clearTimeout(singleClickTimerRef.current); singleClickTimerRef.current = null; }
     };
-  }, [canvasRef.current, engineRef.current, microMode]);
+  }, []);
 
   // Toggle micro overlay visibility based on Micro mode
   useEffect(() => {
@@ -358,7 +485,27 @@ export function Viewport({ scene }: ViewportProps) {
     engineRef.current?.setGridEnabled?.(gridOn);
   }, [gridOn]);
 
-  // Rebuild terrain when parameters change
+  // Apply initial UI-driven rendering params once engine is ready
+  useEffect(() => {
+    if (!engineReady) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+    try {
+      const bo = hexToRgbFloats(blockOverlayHex);
+      engine.setOverlayColor?.([bo[0], bo[1], bo[2], blockOverlayAlpha]);
+      engine.setOverlayThickness?.(blockOverlayThickness);
+
+      const mo = hexToRgbFloats(microCellHex);
+      engine.setMicroCellOverlayColor?.([mo[0], mo[1], mo[2], microCellAlpha]);
+      engine.setMicroCellOverlayThickness?.(microCellThickness);
+
+      const gc = hexToRgbFloats(gridHex);
+      engine.setGridColor?.([gc[0], gc[1], gc[2], gridAlpha]);
+      engine.setGridEnabled?.(gridOn);
+    } catch {}
+  }, [engineReady]);
+
+  // Rebuild terrain when parameters change (offloaded to worker)
   useEffect(() => {
     const engine = engineRef.current;
     const chunk = worldRef.current;
@@ -369,20 +516,39 @@ export function Viewport({ scene }: ViewportProps) {
     microBlocksRef.current = [];
     // Generate and upload new terrain
     const size = 32;
-    const newChunk = generateHeightmapChunk({ size, baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
+    let cancelled = false;
+    (async () => {
+      try {
+        const { default: ChunkWorker } = await import("../workers/chunk-gen.worker?worker&inline" as any);
+        const worker: Worker = new (ChunkWorker as any)();
+        const reqId = Math.random().toString(36).slice(2);
+        const bytes: Uint8Array = await new Promise((resolve, reject) => {
+          const onMsg = (ev: MessageEvent) => {
+            const msg = ev.data as any;
+            if (msg?.id !== reqId) return;
+            worker.removeEventListener("message", onMsg);
+            if (msg?.type === "chunkReady") resolve(msg.bytes as Uint8Array);
+            else if (msg?.type === "chunkError") reject(new Error(msg.error || "chunkError"));
+          };
+          worker.addEventListener("message", onMsg);
+          worker.postMessage({ type: "genHeightmapChunk", id: reqId, params: { size, baseHeight: debBase, amplitude: debAmp, frequency: debFreq } });
+        });
+        if (cancelled) return;
+        const { decodeChunk, resolveMicro: rx } = await import("@ugc/voxels");
+        const newChunk = decodeChunk(bytes);
     worldRef.current = newChunk;
     const accessor: BlockAccessor = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= newChunk.size || y >= newChunk.size || z >= newChunk.size)
       ? ({ kind: "air" } as any)
       : (newChunk.blocks[x + y * newChunk.size + z * newChunk.size * newChunk.size] as any);
     engine.setBlockAccessor(accessor);
-    engine.setMicroResolver((handle: number) => voxResolveMicro(newChunk, handle));
+    engine.setMicroResolver((handle: number) => rx(newChunk as any, handle));
     let remembered: [number, number, number] | null = null;
     for (let z = 0; z < newChunk.size; z++) {
       for (let y = 0; y < newChunk.size; y++) {
         for (let x = 0; x < newChunk.size; x++) {
           const b = newChunk.blocks[x + y * newChunk.size + z * newChunk.size * newChunk.size] as any;
           if (b && b.kind === "micro") {
-            const micro = voxResolveMicro(newChunk, b.handle);
+            const micro = rx(newChunk as any, b.handle);
             if (micro) {
               engine.upsertMicroFromContainer([x, y, z], micro);
               microBlocksRef.current.push([x, y, z]);
@@ -400,7 +566,7 @@ export function Viewport({ scene }: ViewportProps) {
       if (ctrl && !ctrl.isInteracting()) {
         const cx = Math.floor(size / 2);
         const cz = Math.floor(size / 2);
-        const h = defaultHeightFn(cx, cz, { baseHeight: terrainBaseHeight, amplitude: terrainAmplitude, frequency: terrainFrequency });
+        const h = defaultHeightFn(cx, cz, { baseHeight: debBase, amplitude: debAmp, frequency: debFreq });
         const y = Math.max(0, Math.min(size - 1, Math.floor(h))) + 0.5;
         const tx = cx + 0.5, tz = cz + 0.5;
         ctrl.setTarget(tx, y, tz);
@@ -408,7 +574,13 @@ export function Viewport({ scene }: ViewportProps) {
         ctrl.setDistance(Math.min(64, Math.max(8, size * 1.4)));
       }
     } catch {}
-  }, [terrainBaseHeight, terrainAmplitude, terrainFrequency]);
+      } catch (e) {
+        console.error("Chunk worker failed", e);
+      } finally {
+        cancelled = true;
+      }
+    })();
+  }, [debBase, debAmp, debFreq]);
 
   return (
     <div
@@ -430,8 +602,7 @@ export function Viewport({ scene }: ViewportProps) {
           borderRadius: 8,
         }}
       />
-      {/* Utility: color helpers */}
-      <script suppressHydrationWarning>{`/* noop to keep file HTML-valid */`}</script>
+      {/* Utility: color helpers removed (SSR no-op) */}
       {showDebugUi ? (
       <div
         style={{
@@ -466,7 +637,6 @@ export function Viewport({ scene }: ViewportProps) {
               const on = e.currentTarget.checked;
               setMicroMode(on);
               setGridOn(on);
-              engineRef.current?.setGridEnabled?.(on);
             }}
           /> Micro grid
         </label>
@@ -529,27 +699,25 @@ export function Viewport({ scene }: ViewportProps) {
             min={0}
             max={1}
             step={0.01}
-            defaultValue={0.15}
+            value={terrainMetallic}
             onChange={(e) => {
               const metallic = parseFloat(e.currentTarget.value);
-              const roughness =  parseFloat((document.getElementById("roughness-slider") as HTMLInputElement)?.value || "0.5");
-              engineRef.current?.setTerrainMaterialParams?.(metallic, roughness);
+              setTerrainMetallic(metallic);
+              engineRef.current?.setTerrainMaterialParams?.(metallic, terrainRoughness);
             }}
             title="Terrain metallic"
           />
           <span style={{ color: "#9c9c9c", marginLeft: 8 }}>Rough</span>
           <input
-            id="roughness-slider"
             type="range"
             min={0.04}
             max={1}
             step={0.01}
-            defaultValue={0.5}
+            value={terrainRoughness}
             onChange={(e) => {
               const rough = parseFloat(e.currentTarget.value);
-              // Metallic from previous slider; fallback to 0.15
-              const metallic = parseFloat((e.currentTarget.previousElementSibling?.previousElementSibling as HTMLInputElement)?.value || "0.15");
-              engineRef.current?.setTerrainMaterialParams?.(metallic, rough);
+              setTerrainRoughness(rough);
+              engineRef.current?.setTerrainMaterialParams?.(terrainMetallic, rough);
             }}
             title="Terrain roughness"
           />
@@ -577,6 +745,77 @@ export function Viewport({ scene }: ViewportProps) {
             /> Chunk bounds
           </label>
         </label>
+        <div style={{ width: 1, height: 16, background: "#444", margin: "0 4px" }} />
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+          Voxel Material
+          {(["stone","grass","sand","metal","wood","emissive"] as const).map((name, i) => (
+            <button
+              key={name}
+              onClick={() => setBrushMaterialId(i + 1)}
+              style={{
+                padding: "4px 8px",
+                borderRadius: 4,
+                border: brushMaterialId === i + 1 ? "1px solid #32d399" : "1px solid #2f2f2f",
+                background: brushMaterialId === i + 1 ? "rgba(50,211,153,0.14)" : "#1f1f1f",
+                color: "#cacaca",
+                cursor: "pointer",
+              }}
+              title={`${name} (id ${i + 1})`}
+            >{name}</button>
+          ))}
+        </label>
+        <button
+          style={{
+            padding: "6px 10px",
+            background: "#32d399",
+            color: "#0a0a0a",
+            border: 0,
+            borderRadius: 4,
+            cursor: "pointer",
+          }}
+          onClick={() => {
+            const engine = engineRef.current;
+            const chunk = worldRef.current;
+            const block = lastMicroBlockRef.current;
+            if (!engine || !chunk || !block) return;
+            // Ensure micro exists
+            const idx = block[0] + block[1] * chunk.size + block[2] * chunk.size * chunk.size;
+            const b: any = chunk.blocks[idx];
+            if (!b || b.kind !== "micro") {
+              const handle = voxEnsureMicro(chunk, block[0], block[1], block[2]);
+              if (handle < 0) return;
+            }
+            const bb: any = chunk.blocks[idx];
+            const mc = voxResolveMicro(chunk, bb.handle)!;
+            // Spherical mask fill: radius in cells
+            const res = MICRO_RES;
+            const center = (MICRO_RES - 1) / 2;
+            const cx = center, cy = center, cz = center;
+            const radius = Math.max(0, center - 0.3);
+            const r2 = radius * radius;
+            for (let z = 0; z < res; z++) {
+              for (let y = 0; y < res; y++) {
+                for (let x = 0; x < res; x++) {
+                  const dx = x - cx, dy = y - cy, dz = z - cz;
+                  const inside = (dx*dx + dy*dy + dz*dz) <= r2;
+                  if (!inside) continue;
+                  const cell = x + y * res + z * res * res;
+                  if (mc.getMaterialAt(cell) == null) mc.setCell(cell, brushMaterialId);
+                }
+              }
+            }
+            const allFilled = (mc as any).isUniform === true && (mc as any).getFilledCount && (mc as any).getFilledCount() === MICRO_RES * MICRO_RES * MICRO_RES;
+            const filledMat = (mc as any).getUniformMaterial?.() ?? null;
+            if (allFilled && filledMat != null) {
+              (chunk.blocks as any)[idx] = { kind: "solid", materialId: filledMat };
+              engine.removeMicroRenderable(block);
+              try { engine.rebuildCoarseFromChunk(chunk as any); } catch {}
+            } else {
+              engine.upsertMicroFromContainer(block, mc);
+            }
+          }}
+          title="Fill hovered micro block with a spherical mask"
+        >Micro Fill</button>
         <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
           Terrain
           <span style={{ color: "#9c9c9c" }}>Base</span>
@@ -795,6 +1034,46 @@ export function Viewport({ scene }: ViewportProps) {
       ) : null}
     </div>
   );
+}
+
+function computeExtrudeEnd(anchor: { block: [number, number, number]; face: "px"|"nx"|"py"|"ny"|"pz"|"nz" }, currentBlock: [number, number, number]): [number, number, number] {
+  const [ax, ay, az] = anchor.block;
+  const [cx, cy, cz] = currentBlock;
+  switch (anchor.face) {
+    case "px": return [Math.max(ax, cx), ay, az];
+    case "nx": return [Math.min(ax, cx), ay, az];
+    case "py": return [ax, Math.max(ay, cy), az];
+    case "ny": return [ax, Math.min(ay, cy), az];
+    case "pz": return [ax, ay, Math.max(az, cz)];
+    case "nz": return [ax, ay, Math.min(az, cz)];
+  }
+}
+
+function rangeAlongNormal(anchor: { block: [number, number, number]; face: "px"|"nx"|"py"|"ny"|"pz"|"nz" }, end: [number, number, number]): [[number, number, number], [number, number, number]] {
+  const n = faceNormal(anchor.face);
+  const start: [number, number, number] = [anchor.block[0] + n[0], anchor.block[1] + n[1], anchor.block[2] + n[2]];
+  const min: [number, number, number] = [
+    Math.min(start[0], end[0]),
+    Math.min(start[1], end[1]),
+    Math.min(start[2], end[2])
+  ];
+  const max: [number, number, number] = [
+    Math.max(start[0], end[0]),
+    Math.max(start[1], end[1]),
+    Math.max(start[2], end[2])
+  ];
+  return [min, max];
+}
+
+function faceNormal(face: "px"|"nx"|"py"|"ny"|"pz"|"nz"): [number, number, number] {
+  switch (face) {
+    case "px": return [1, 0, 0];
+    case "nx": return [-1, 0, 0];
+    case "py": return [0, 1, 0];
+    case "ny": return [0, -1, 0];
+    case "pz": return [0, 0, 1];
+    case "nz": return [0, 0, -1];
+  }
 }
 
 function hexToRgbFloats(hex: string): [number, number, number] {

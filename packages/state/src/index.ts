@@ -14,6 +14,12 @@ export type Euler = TransformData["rotation"];
 export type SceneEntity = SceneEntityDescriptor;
 export type SceneState = SceneDescriptor;
 
+export type MaterialProps = MaterialDescriptor;
+export type MaterialUpdate = Partial<MaterialProps> & {
+  baseColor?: Vec3;
+  emissiveColor?: Vec3;
+};
+
 export interface EditorState {
   scenes: SceneState[];
   activeSceneId: string | null;
@@ -23,16 +29,26 @@ export interface EditorState {
   setActiveScene: (sceneId: string) => void;
   selectEntity: (entityId: string | null) => void;
   updateEntityTransform: (entityId: string, transform: Partial<TransformData>) => void;
-  updateEntityMaterial: (
-    entityId: string,
-    material: Partial<MaterialDescriptor> & {
-      baseColor?: Vec3;
-      emissiveColor?: Vec3;
-    }
-  ) => void;
+  updateEntityMaterial: (entityId: string, material: MaterialUpdate) => void;
   setEntityPrimitive: (entityId: string, primitive: PrimitiveType | undefined) => void;
   setEntityMesh: (entityId: string, mesh: MeshReference | null) => void;
   updateEntityScript: (entityId: string, script: string) => void;
+  // Scene-level CRUD
+  addScene: (scene: SceneState) => void;
+  removeScene: (sceneId: string) => void;
+  renameScene: (sceneId: string, name: string) => void;
+  setSceneAssetBaseUrl: (sceneId: string, assetBaseUrl: string | undefined) => void;
+  // Entity-level CRUD
+  addEntity: (sceneId: string, entity: SceneEntity) => void;
+  removeEntity: (sceneId: string, entityId: string) => void;
+  duplicateEntity: (sceneId: string, entityId: string, newId?: string) => void;
+  renameEntity: (sceneId: string, entityId: string, name: string) => void;
+  reorderEntity: (sceneId: string, entityId: string, newIndex: number) => void;
+  updateEntityPhysics: (
+    sceneId: string,
+    entityId: string,
+    physics: SceneEntityDescriptor["physics"] | null
+  ) => void;
   setScenes: (scenes: SceneState[]) => void;
   togglePlay: () => void;
   toggleDebugUi: () => void;
@@ -152,6 +168,7 @@ export const useEditorStore = createWithEqualityFn<EditorState>()(
       set((state) => {
         state.selectedEntityId = entityId;
       }),
+    // Scene CRUD
     updateEntityTransform: (entityId, transform) =>
       set((state) => {
         for (const scene of state.scenes) {
@@ -235,6 +252,107 @@ export const useEditorStore = createWithEqualityFn<EditorState>()(
           }
         }
       }),
+    addScene: (scene) =>
+      set((state) => {
+        state.scenes.push(scene);
+        if (!state.activeSceneId) {
+          state.activeSceneId = state.scenes[0]?.id ?? null;
+          state.selectedEntityId = state.scenes[0]?.entities[0]?.id ?? null;
+        }
+      }),
+    removeScene: (sceneId) =>
+      set((state) => {
+        const index = state.scenes.findIndex((s) => s.id === sceneId);
+        if (index === -1) return;
+        const removingActive = state.activeSceneId === sceneId;
+        state.scenes.splice(index, 1);
+        if (removingActive) {
+          state.activeSceneId = state.scenes[0]?.id ?? null;
+          state.selectedEntityId = state.scenes[0]?.entities[0]?.id ?? null;
+        }
+      }),
+    renameScene: (sceneId, name) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (scene) {
+          scene.name = name;
+        }
+      }),
+    setSceneAssetBaseUrl: (sceneId, assetBaseUrl) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (scene) {
+          if (assetBaseUrl === undefined) {
+            delete (scene as any).assetBaseUrl;
+          } else {
+            scene.assetBaseUrl = assetBaseUrl;
+          }
+        }
+      }),
+    addEntity: (sceneId, entity) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        scene.entities.push(deepCloneEntity(entity));
+      }),
+    removeEntity: (sceneId, entityId) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const idx = scene.entities.findIndex((e) => e.id === entityId);
+        if (idx === -1) return;
+        const isRemovingSelected = state.selectedEntityId === entityId;
+        scene.entities.splice(idx, 1);
+        if (isRemovingSelected) {
+          // If the removed entity was selected, clear selection or move to first entity of the same scene if it's still active
+          if (state.activeSceneId === sceneId) {
+            state.selectedEntityId = scene.entities[0]?.id ?? null;
+          } else {
+            state.selectedEntityId = null;
+          }
+        }
+      }),
+    duplicateEntity: (sceneId, entityId, newId) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const entity = scene.entities.find((e) => e.id === entityId);
+        if (!entity) return;
+        const copy = deepCloneEntity(entity);
+        copy.id = newId ?? generateUniqueEntityId(scene, entity.id);
+        copy.name = `${entity.name} (Copy)`;
+        scene.entities.push(copy);
+      }),
+    renameEntity: (sceneId, entityId, name) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const entity = scene.entities.find((e) => e.id === entityId);
+        if (entity) entity.name = name;
+      }),
+    reorderEntity: (sceneId, entityId, newIndex) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const currentIndex = scene.entities.findIndex((e) => e.id === entityId);
+        if (currentIndex === -1) return;
+        const clampedIndex = Math.max(0, Math.min(scene.entities.length - 1, newIndex));
+        if (clampedIndex === currentIndex) return;
+        const [moved] = scene.entities.splice(currentIndex, 1);
+        scene.entities.splice(clampedIndex, 0, moved);
+      }),
+    updateEntityPhysics: (sceneId, entityId, physics) =>
+      set((state) => {
+        const scene = state.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const entity = scene.entities.find((e) => e.id === entityId);
+        if (!entity) return;
+        if (physics == null) {
+          delete (entity as any).physics;
+        } else {
+          entity.physics = { ...physics } as any;
+        }
+      }),
     setScenes: (scenes) =>
       set((state) => {
         state.scenes = scenes;
@@ -266,3 +384,50 @@ export const selectSelectedEntity = (state: EditorState) => {
   }
   return activeScene.entities.find((entity) => entity.id === state.selectedEntityId) ?? null;
 };
+
+export const selectSceneById = (state: EditorState, id: string) =>
+  state.scenes.find((scene) => scene.id === id) ?? null;
+
+export const selectEntityById = (state: EditorState, id: string) => {
+  for (const scene of state.scenes) {
+    const entity = scene.entities.find((e) => e.id === id);
+    if (entity) return entity;
+  }
+  return null;
+};
+
+export const selectActiveSceneEntities = (state: EditorState) =>
+  selectActiveScene(state)?.entities ?? [];
+
+function deepCloneEntity(entity: SceneEntityDescriptor): SceneEntityDescriptor {
+  return {
+    ...entity,
+    transform: {
+      position: [...entity.transform.position] as Vec3,
+      rotation: [...entity.transform.rotation] as Euler,
+      scale: [...entity.transform.scale] as Vec3,
+    },
+    material: entity.material
+      ? {
+          baseColor: [...entity.material.baseColor] as Vec3,
+          baseColorAlpha: entity.material.baseColorAlpha,
+          metallic: entity.material.metallic,
+          roughness: entity.material.roughness,
+          ambientOcclusion: entity.material.ambientOcclusion,
+          emissiveColor: entity.material.emissiveColor
+            ? ([...entity.material.emissiveColor] as Vec3)
+            : undefined,
+        }
+      : undefined,
+    mesh: entity.mesh ? { ...entity.mesh } : undefined,
+    color: entity.color ? ([...entity.color] as Vec3) : undefined,
+    physics: entity.physics ? { ...entity.physics } : undefined,
+  };
+}
+
+function generateUniqueEntityId(scene: SceneState, baseId: string): string {
+  const makeId = (n: number) => (n === 1 ? `${baseId}-copy` : `${baseId}-copy-${n}`);
+  let i = 1;
+  while (scene.entities.some((e) => e.id === makeId(i))) i++;
+  return makeId(i);
+}

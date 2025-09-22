@@ -1,0 +1,13 @@
+{
+  "name": "@ugc/wasm",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Rust wasm-bindgen package for UGC platform",
+  "scripts": {
+    "build": "wasm-pack build --target web --out-dir pkg --out-name ugc_wasm",
+    "test": "cargo test --quiet"
+  },
+  "devDependencies": {
+    "wasm-pack": "^0.12.1"
+  }
+}

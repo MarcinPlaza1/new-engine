@@ -10,6 +10,9 @@ const resolvePkg = (pkg: string) => path.resolve(__dirname, `../../packages/${pk
 
 export default defineConfig({
   plugins: [react()],
+  worker: {
+    format: "es",
+  },
   server: {
     port: 5173,
     host: "0.0.0.0",

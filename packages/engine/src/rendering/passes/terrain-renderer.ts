@@ -1,4 +1,4 @@
-import type { RenderEntity } from "../scene";
+import type { RenderEntity } from "../../scene";
 
 export class TerrainRenderer {
   private basePipeline: GPURenderPipeline;
